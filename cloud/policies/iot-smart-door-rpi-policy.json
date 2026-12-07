@@ -1,0 +1,13 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {"Effect": "Allow", "Action": "iot:Connect",
+     "Resource": "arn:aws:iot:ap-southeast-2:893100345062:client/smart-door-*"},
+    {"Effect": "Allow", "Action": "iot:Publish",
+     "Resource": "arn:aws:iot:ap-southeast-2:893100345062:topic/lock/event"},
+    {"Effect": "Allow", "Action": "iot:Subscribe",
+     "Resource": "arn:aws:iot:ap-southeast-2:893100345062:topicfilter/lock/cmd"},
+    {"Effect": "Allow", "Action": "iot:Receive",
+     "Resource": "arn:aws:iot:ap-southeast-2:893100345062:topic/lock/cmd"}
+  ]
+}
