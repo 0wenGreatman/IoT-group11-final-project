@@ -46,9 +46,9 @@ iot = boto3.client(
 )
 
 REPLY_TEXT = {
-    "allow": "已通知門鎖開門 🔓",
-    "deny": "已讀不開 ✓",
-    "expired": "此請求已過期（超過 5 分鐘），門維持上鎖。",
+    "allow": "開門 ",
+    "deny": "拒絕開門 ",
+    "expired": "此請求已過期（超過 5 分鐘）。",
 }
 
 

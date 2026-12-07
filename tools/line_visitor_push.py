@@ -1,12 +1,35 @@
+"""Push a visitor notification to the room owner via LINE.
+
+Sends two messages in one push:
+  1. an image message (full photo, tap to enlarge)
+  2. a confirm template with Allow / Deny postback buttons
+
+Usage:
+  python tools/line_visitor_push.py --url https://example.com/photo.jpg
+  python tools/line_visitor_push.py --s3-key events/test.jpg [--expires 600]
+
+.env (repo root):
+  LINE_CHANNEL_ACCESS_TOKEN=...
+  LINE_OWNER_USER_ID=U...
+  S3_BUCKET=your-bucket-name        # only needed for --s3-key
+  AWS_REGION=ap-northeast-1         # only needed for --s3-key
+
+pip install -r requirements.txt
+"""
+
 import argparse
 import os
 import time
 import uuid
 
-import requests
+import json
+import urllib.error
+import urllib.request
+from pathlib import Path
+
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push"
 TOKEN = os.environ["LINE_CHANNEL_ACCESS_TOKEN"]
@@ -68,15 +91,19 @@ def build_messages(image_url: str, event_id: str) -> list[dict]:
 
 def push(image_url: str, event_id: str | None = None) -> str:
     event_id = event_id or str(uuid.uuid4())
-    r = requests.post(
+    req = urllib.request.Request(
         LINE_PUSH_URL,
-        headers={"Authorization": f"Bearer {TOKEN}"},
-        json={"to": OWNER, "messages": build_messages(image_url, event_id)},
-        timeout=10,
+        data=json.dumps({"to": OWNER, "messages": build_messages(image_url, event_id)}).encode(),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {TOKEN}"},
+        method="POST",
     )
-    print(r.status_code, r.text)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            print(resp.status, resp.read().decode())
+    except urllib.error.HTTPError as e:
+        print(e.code, e.read().decode())
+        raise
     print("event_id =", event_id)
-    r.raise_for_status()
     return event_id
 
 

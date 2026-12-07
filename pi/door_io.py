@@ -1,0 +1,55 @@
+"""Door hardware used by knock_capture.py: the I2C LCD1602 and the latch servo.
+
+show() prints every message, and also writes it to the LCD when an I2C
+address is given (same lcd_driver as lcd_check.py, from Unit 4).
+
+unlock_then_relock() is a placeholder until the SG90 latch is wired:
+fill in _open_latch() / _close_latch() with the servo code and keep the
+rest unchanged.
+"""
+
+import time
+
+RELOCK_SECONDS = 8  # how long the latch stays open
+
+
+class DoorIO:
+    def __init__(self, lcd_address: int | None = None, relock_seconds: int = RELOCK_SECONDS) -> None:
+        self.relock_seconds = relock_seconds
+        self.lcd = None
+        if lcd_address is not None:
+            from lcd_driver import LCD  # Unit 4 driver, see lcd_check.py
+
+            self.lcd = LCD(pi_rev=2, i2c_addr=lcd_address, backlight=True)
+
+    # ---------- LCD ----------
+
+    def show(self, line1: str, line2: str = "") -> None:
+        print(f"[LCD] {line1} / {line2}", flush=True)
+        if self.lcd is not None:
+            try:
+                self.lcd.message(line1.ljust(16)[:16], 1)
+                self.lcd.message(line2.ljust(16)[:16], 2)
+            except OSError as exc:
+                print(f"[LCD] write failed: {exc}", flush=True)
+
+    # ---------- latch ----------
+
+    def _open_latch(self) -> None:
+        # TODO(A): turn the SG90 to the open angle
+        print("[LATCH] open", flush=True)
+
+    def _close_latch(self) -> None:
+        # TODO(A): turn the SG90 back to the locked angle
+        print("[LATCH] locked", flush=True)
+
+    def unlock_then_relock(self) -> None:
+        self._open_latch()
+        try:
+            time.sleep(self.relock_seconds)
+        finally:
+            self._close_latch()
+
+    def close(self) -> None:
+        if self.lcd is not None:
+            self.lcd.bus.close()

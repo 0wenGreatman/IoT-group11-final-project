@@ -65,7 +65,7 @@ def build_messages(image_url: str, event_id: str, ts: int) -> list:
             "altText": "叩叩！有人在敲門",
             "template": {
                 "type": "confirm",
-                "text": f"叩叩！有人在敲門\n{when}，非主人，要開門嗎？",
+                "text": f"叩叩！有人在敲門\n{when}，要開門嗎？",
                 "actions": [
                     {
                         "type": "postback",
