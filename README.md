@@ -121,7 +121,7 @@ python pi/knock_capture.py --active high --identify --lcd-address 0x27
 python pi/knock_capture.py --active high --identify --cloud --lcd-address 0x27
 ```
 
-`--active` 與 `--lcd-address` 依實測調整。根目錄的四支同名腳本會轉呼叫 `pi/` 內的程式。
+`--active` 與 `--lcd-address` 依實測調整。
 
 目前 `door_io.py` 的 SG90 開鎖與上鎖方法會印出模擬訊息。實體門閂動作需要接上硬體並完成控制程式。
 

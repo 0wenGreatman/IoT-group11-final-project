@@ -1,4 +1,7 @@
-"""Check a powered SG90 on the bench with a small movement and return."""
+"""
+(Deprecated)
+Check a powered SG90 on the bench with a small movement and return.
+"""
 
 import argparse
 import time
