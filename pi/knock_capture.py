@@ -1,6 +1,6 @@
 """Wake the camera on a knock, save a face photo, and optionally identify it.
 
-With --identify --cloud the full door flow runs:
+With --identify --cloud --stepper the full door flow runs:
   owner    -> LCD ACCESS GRANTED, open latch, upload photo + log to S3
   visitor  -> LCD VISITOR WAITING, LINE asks the owner (smart_door_cloud),
               allow -> open latch; deny / timeout / failure -> NICE TRY
@@ -12,14 +12,23 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 from threading import Event
 from uuid import uuid4
 
+if __package__:
+    from .door_io import DoorIO, LatchMotionError
+    from .owner_face import DEFAULT_THRESHOLD, MODELS_DIR, OWNER_PROFILE, FaceMatch, FaceModels, load_profile
+else:
+    from door_io import DoorIO, LatchMotionError
+    from owner_face import DEFAULT_THRESHOLD, MODELS_DIR, OWNER_PROFILE, FaceMatch, FaceModels, load_profile
+
 SETTLE_SECONDS = 0.5
 CAMERA_WARMUP_SECONDS = 0.5
 FACE_SEARCH_SECONDS = 8.0
+STATUS_SECONDS = 3.0
 FACE_CASCADE = "/usr/share/opencv4/haarcascades/haarcascade_frontalface_default.xml"
 
 
@@ -61,15 +70,6 @@ def capture_face(camera, detector, output: Path) -> bool:
         camera.stop()
 
 
-def parse_identity(text: str) -> dict:
-    """Turn 'result=visitor score=0.412 threshold=0.650' into a dict."""
-    fields = dict(part.split("=", 1) for part in text.split() if "=" in part)
-    for name in ("score", "threshold"):
-        if name in fields:
-            fields[name] = float(fields[name])
-    return fields
-
-
 VISITOR_RESULTS = {  # smart_door_cloud.handle_stranger() -> log result
     "allow": "allowed",
     "deny": "denied",
@@ -79,53 +79,72 @@ VISITOR_RESULTS = {  # smart_door_cloud.handle_stranger() -> log result
 }
 
 
-def act_on_identity(event_id: str, photo: Path, identity: dict, cloud, door) -> None:
-    ts = int(time.time())
-    details = {k: v for k, v in identity.items() if k in ("score", "threshold", "reason")}
+def run_latch(event_id: str, door: DoorIO) -> dict:
+    try:
+        return {"latch_opened": door.unlock_then_relock()}
+    except LatchMotionError as exc:
+        print(f"event_id={event_id} latch_error={exc}", file=sys.stderr, flush=True)
+        door.show_status("latch_error")
+        time.sleep(STATUS_SECONDS)
+        return {"latch_opened": exc.opened, "latch_error": str(exc)}
 
-    if identity.get("result") == "owner":
-        door.show("ACCESS GRANTED", "PLEASE ENTER")
+
+def act_on_identity(event_id: str, photo: Path, identity: FaceMatch, cloud, door: DoorIO) -> None:
+    ts = int(time.time())
+    if identity.score is None:
+        details = {"reason": identity.reason}
+    else:
+        details = {"score": identity.score, "threshold": identity.threshold}
+
+    if identity.status == "owner":
+        door.show_status("owner")
+        latch_details = {"latch_opened": False}
+        latch_done = Event()
         uploader = None
         if cloud is not None:  # upload while the latch is open, not before
             def log_owner() -> None:
                 key = cloud.upload_photo(event_id, photo)
-                cloud.log_event(event_id, "owner", ts, photo_key=key, latch_opened=True, **details)
+                latch_done.wait()
+                cloud.log_event(event_id, "owner", ts, photo_key=key, **latch_details, **details)
 
             uploader = threading.Thread(target=log_owner, daemon=True)
             uploader.start()
-        door.unlock_then_relock()
+        try:
+            latch_details = run_latch(event_id, door)
+        finally:
+            latch_done.set()
         if uploader is not None:
             uploader.join(timeout=15)
 
     elif cloud is None:
-        door.show("NICE TRY", "ACCESS DENIED")
-        time.sleep(3)
+        status = "denied"
+        if identity.status == "unknown":
+            status = {"multiple_faces": "unknown", "no_face": "no_face"}.get(identity.reason, "error")
+        door.show_status(status)
+        time.sleep(STATUS_SECONDS)
 
     else:  # visitor, multiple faces, or unreadable face -> ask the owner
-        door.show("VISITOR WAITING", "PLEASE WAIT")
+        door.show_status("visitor")
         decision = cloud.handle_stranger(event_id, photo, ts)
         print(f"event_id={event_id} decision={decision}", flush=True)
-        opened = decision == "allow"
-        if opened:
-            door.show("ACCESS GRANTED", "PLEASE ENTER")
-            door.unlock_then_relock()
+        latch_details = {"latch_opened": False}
+        if decision == "allow":
+            door.show_status("owner")
+            latch_details = run_latch(event_id, door)
         else:
-            door.show("NICE TRY", "ACCESS DENIED")
+            door.show_status("denied")
         photo_key = None if decision == "upload_failed" else f"events/{event_id}.jpg"
         cloud.log_event(
             event_id, VISITOR_RESULTS.get(decision, decision), ts,
-            photo_key=photo_key, latch_opened=opened,
-            identity=identity.get("result"), **details,
+            photo_key=photo_key, identity=identity.status, **latch_details, **details,
         )
-        if not opened:
-            time.sleep(3)
-
-    door.show("READY", "KNOCK TO START")
+        if decision != "allow":
+            time.sleep(STATUS_SECONDS)
 
 
 def capture_knock(
-    photo_dir: Path, camera, detector, identify_photo: Callable[[Path], str] | None = None,
-    cloud=None, door=None,
+    photo_dir: Path, camera, detector, identify_photo: Callable[[Path], FaceMatch] | None = None,
+    cloud=None, door: DoorIO | None = None,
 ) -> None:
     event_id = uuid4().hex
     output = photo_dir / f"{event_id}.jpg"
@@ -134,21 +153,24 @@ def capture_knock(
     try:
         if not capture_face(camera, detector, pending):
             print(f"event_id={event_id} result=no_face", flush=True)
+            if door is not None:
+                door.show_status("no_face")
+                time.sleep(STATUS_SECONDS)
             return
         pending.replace(output)
     finally:
         pending.unlink(missing_ok=True)
     print(f"event_id={event_id} photo={output.resolve()}", flush=True)
     if identify_photo is not None:
-        text = identify_photo(output)
-        print(f"event_id={event_id} {text}", flush=True)
+        identity = identify_photo(output)
+        print(f"event_id={event_id} {identity}", flush=True)
         if door is not None:
-            act_on_identity(event_id, output, parse_identity(text), cloud, door)
+            act_on_identity(event_id, output, identity, cloud, door)
 
 
 def watch_knocks(
-    sensor, photo_dir: Path, camera, detector, identify_photo: Callable[[Path], str] | None = None,
-    cloud=None, door=None,
+    sensor, photo_dir: Path, camera, detector, identify_photo: Callable[[Path], FaceMatch] | None = None,
+    cloud=None, door: DoorIO | None = None,
 ) -> None:
     import cv2
 
@@ -156,20 +178,27 @@ def watch_knocks(
     triggered = Event()
     sensor.when_activated = triggered.set
     if door is not None:
-        door.show("READY", "KNOCK TO START")
+        door.show_status("ready")
 
     while True:
         # Knocks during processing (incl. the up-to-300 s wait for the owner)
         # only set the event again; it is cleared below, so they are ignored.
         print("Ready for a knock", flush=True)
         triggered.wait()
+        if door is not None:
+            door.show_status("searching")
         try:
             capture_knock(photo_dir, camera, detector, identify_photo, cloud, door)
         except (OSError, RuntimeError, cv2.error) as exc:
             print(f"Knock processing failed: {exc}", file=sys.stderr, flush=True)
+            if door is not None:
+                door.show_status("error")
+                time.sleep(STATUS_SECONDS)
         # Keep the event set until the camera and door vibration have settled.
         time.sleep(SETTLE_SECONDS)
         triggered.clear()
+        if door is not None:
+            door.show_status("ready")
 
 
 def main() -> None:
@@ -186,7 +215,9 @@ def main() -> None:
     mode.add_argument("--active", choices=("high", "low"), help="Level caused by a knock")
     parser.add_argument("--identify", action="store_true", help="Compare each photo with the owner profile")
     parser.add_argument("--cloud", action="store_true",
-                        help="Ask the owner on LINE for visitors and log every knock to S3")
+                        help="Ask the owner on LINE for visitors and log face captures to S3")
+    parser.add_argument("--stepper", action="store_true",
+                        help="Drive the 28BYJ-48 latch from its closed starting position")
     parser.add_argument("--lcd-address", type=lambda value: int(value, 0),
                         help="LCD I2C address, for example 0x27 (omit to print only)")
     parser.add_argument("--certs-dir", type=Path, default=Path(__file__).resolve().parents[1] / "certs",
@@ -196,6 +227,13 @@ def main() -> None:
         parser.error("--identify requires --active")
     if args.cloud and not args.identify:
         parser.error("--cloud requires --identify")
+    if args.stepper and not args.identify:
+        parser.error("--stepper requires --identify")
+    if args.lcd_address is not None:
+        if not args.identify:
+            parser.error("--lcd-address requires --identify")
+        if not 0x08 <= args.lcd_address <= 0x77:
+            parser.error("Choose a device address from the I2C scan")
 
     try:
         from gpiozero import DigitalInputDevice
@@ -205,7 +243,10 @@ def main() -> None:
         parser.exit(1, "GPIO Zero is missing. Install python3-gpiozero on Raspberry Pi OS.\n")
 
     try:
-        with DigitalInputDevice(args.pin, pull_up=None, active_state=args.active != "low") as sensor:
+        with ExitStack() as devices:
+            sensor = devices.enter_context(DigitalInputDevice(
+                args.pin, pull_up=None, active_state=args.active != "low"
+            ))
             if args.probe:
                 probe_levels(sensor)
                 return
@@ -219,8 +260,6 @@ def main() -> None:
 
             identify_photo = None
             if args.identify:
-                from owner_face import DEFAULT_THRESHOLD, MODELS_DIR, OWNER_PROFILE, FaceModels, load_profile
-
                 try:
                     references = load_profile(OWNER_PROFILE)
                     models = FaceModels(MODELS_DIR)
@@ -230,27 +269,31 @@ def main() -> None:
 
             door = cloud = None
             if args.identify:
-                from door_io import DoorIO
-
-                door = DoorIO(args.lcd_address)
+                try:
+                    door = DoorIO(args.lcd_address, stepper=args.stepper)
+                except ModuleNotFoundError as exc:
+                    if exc.name != "smbus2":
+                        raise
+                    parser.exit(1, "Install python3-smbus2 on Raspberry Pi OS.\n")
+                except OSError as exc:
+                    parser.exit(1, f"Cannot initialize door hardware: {exc}\n")
+                devices.callback(door.close)
             if args.cloud:
-                from smart_door_cloud import SmartDoorCloud
+                if __package__:
+                    from .smart_door_cloud import SmartDoorCloud
+                else:
+                    from smart_door_cloud import SmartDoorCloud
 
                 cloud = SmartDoorCloud(certs_dir=args.certs_dir)
+                devices.callback(cloud.close)
 
             camera = Picamera2()
-            try:
-                camera.configure(camera.create_preview_configuration(
-                    main={"size": (1280, 960), "format": "RGB888"},
-                    queue=False,
-                ))
-                watch_knocks(sensor, args.photo_dir, camera, detector, identify_photo, cloud, door)
-            finally:
-                camera.close()
-                if cloud is not None:
-                    cloud.close()
-                if door is not None:
-                    door.close()
+            devices.callback(camera.close)
+            camera.configure(camera.create_preview_configuration(
+                main={"size": (1280, 960), "format": "RGB888"},
+                queue=False,
+            ))
+            watch_knocks(sensor, args.photo_dir, camera, detector, identify_photo, cloud, door)
     except KeyboardInterrupt:
         pass
 

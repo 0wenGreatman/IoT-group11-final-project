@@ -2,6 +2,7 @@
 
 import argparse
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 
@@ -12,6 +13,19 @@ DEFAULT_THRESHOLD = 0.65
 
 class FaceImageError(ValueError):
     """A photo does not contain one usable face."""
+
+
+@dataclass(frozen=True)
+class FaceMatch:
+    status: str
+    threshold: float
+    score: float | None = None
+    reason: str = ""
+
+    def __str__(self) -> str:
+        if self.score is None:
+            return f"result={self.status} reason={self.reason}"
+        return f"result={self.status} score={self.score:.3f} threshold={self.threshold:.3f}"
 
 
 class FaceModels:
@@ -50,18 +64,18 @@ class FaceModels:
         aligned = self.recognizer.alignCrop(image, faces[0])
         return self.recognizer.feature(aligned).copy()
 
-    def identify(self, path: Path, references, threshold: float) -> str:
+    def identify(self, path: Path, references, threshold: float) -> FaceMatch:
         try:
             query = self.feature(path)
         except FaceImageError as exc:
-            return f"result=unknown reason={exc}"
+            return FaceMatch("unknown", threshold, reason=str(exc))
 
         score = max(
             self.recognizer.match(query, reference.reshape(1, -1), self.cv2.FaceRecognizerSF_FR_COSINE)
             for reference in references
         )
-        result = "owner" if score >= threshold else "visitor"
-        return f"result={result} score={score:.3f} threshold={threshold:.3f}"
+        status = "owner" if score >= threshold else "visitor"
+        return FaceMatch(status, threshold, score)
 
 
 def enroll(models: FaceModels, photos: list[Path], profile: Path) -> None:
