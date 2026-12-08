@@ -4,10 +4,14 @@ import argparse
 import sys
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 from threading import Event
 from uuid import uuid4
+
+from lcd_check import open_lcd, show_status
+from owner_face import FaceMatch
 
 SETTLE_SECONDS = 0.5
 CAMERA_WARMUP_SECONDS = 0.5
@@ -54,8 +58,8 @@ def capture_face(camera, detector, output: Path) -> bool:
 
 
 def capture_knock(
-    photo_dir: Path, camera, detector, identify_photo: Callable[[Path], str] | None = None
-) -> None:
+    photo_dir: Path, camera, detector, identify_photo: Callable[[Path], FaceMatch] | None = None
+) -> str:
     event_id = uuid4().hex
     output = photo_dir / f"{event_id}.jpg"
     pending = photo_dir / f".{event_id}.jpg"
@@ -63,17 +67,25 @@ def capture_knock(
     try:
         if not capture_face(camera, detector, pending):
             print(f"event_id={event_id} result=no_face", flush=True)
-            return
+            return "no_face"
         pending.replace(output)
     finally:
         pending.unlink(missing_ok=True)
     print(f"event_id={event_id} photo={output.resolve()}", flush=True)
     if identify_photo is not None:
-        print(f"event_id={event_id} {identify_photo(output)}", flush=True)
+        match = identify_photo(output)
+        print(f"event_id={event_id} {match}", flush=True)
+        return match.status
+    return "ready"
 
 
 def watch_knocks(
-    sensor, photo_dir: Path, camera, detector, identify_photo: Callable[[Path], str] | None = None
+    sensor,
+    photo_dir: Path,
+    camera,
+    detector,
+    identify_photo: Callable[[Path], FaceMatch] | None = None,
+    lcd=None,
 ) -> None:
     import cv2
 
@@ -81,13 +93,24 @@ def watch_knocks(
     triggered = Event()
     sensor.when_activated = triggered.set
 
+    def update_lcd(status: str) -> None:
+        if lcd is not None:
+            try:
+                show_status(lcd, status)
+            except OSError as exc:
+                print(f"LCD update failed: {exc}", file=sys.stderr, flush=True)
+
+    update_lcd("ready")
     while True:
         print("Ready for a knock", flush=True)
         triggered.wait()
+        update_lcd("searching")
         try:
-            capture_knock(photo_dir, camera, detector, identify_photo)
+            status = capture_knock(photo_dir, camera, detector, identify_photo)
         except (OSError, RuntimeError, cv2.error) as exc:
             print(f"Knock processing failed: {exc}", file=sys.stderr, flush=True)
+            status = "error"
+        update_lcd(status)
         # Keep the event set until the camera and door vibration have settled.
         time.sleep(SETTLE_SECONDS)
         triggered.clear()
@@ -106,9 +129,15 @@ def main() -> None:
     mode.add_argument("--probe", action="store_true", help="Print the sensor's raw levels")
     mode.add_argument("--active", choices=("high", "low"), help="Level caused by a knock")
     parser.add_argument("--identify", action="store_true", help="Compare each photo with the owner profile")
+    parser.add_argument("--lcd-address", type=lambda value: int(value, 0), help="LCD I2C address, e.g. 0x27")
     args = parser.parse_args()
     if args.probe and args.identify:
         parser.error("--identify requires --active")
+    if args.lcd_address is not None:
+        if not args.identify:
+            parser.error("--lcd-address requires --identify")
+        if not 0x08 <= args.lcd_address <= 0x77:
+            parser.error("Choose a device address from the I2C scan")
 
     try:
         from gpiozero import DigitalInputDevice
@@ -118,7 +147,10 @@ def main() -> None:
         parser.exit(1, "GPIO Zero is missing. Install python3-gpiozero on Raspberry Pi OS.\n")
 
     try:
-        with DigitalInputDevice(args.pin, pull_up=None, active_state=args.active != "low") as sensor:
+        with ExitStack() as devices:
+            sensor = devices.enter_context(DigitalInputDevice(
+                args.pin, pull_up=None, active_state=args.active != "low"
+            ))
             if args.probe:
                 probe_levels(sensor)
                 return
@@ -141,15 +173,20 @@ def main() -> None:
                     parser.exit(1, f"Cannot start face identification: {exc}\n")
                 identify_photo = partial(models.identify, references=references, threshold=DEFAULT_THRESHOLD)
 
+            lcd = None
+            if args.lcd_address is not None:
+                try:
+                    lcd = devices.enter_context(open_lcd(args.lcd_address))
+                except (ModuleNotFoundError, OSError) as exc:
+                    parser.exit(1, f"Cannot open I2C LCD at 0x{args.lcd_address:02x}: {exc}\n")
+
             camera = Picamera2()
-            try:
-                camera.configure(camera.create_preview_configuration(
-                    main={"size": (1280, 960), "format": "RGB888"},
-                    queue=False,
-                ))
-                watch_knocks(sensor, args.photo_dir, camera, detector, identify_photo)
-            finally:
-                camera.close()
+            devices.callback(camera.close)
+            camera.configure(camera.create_preview_configuration(
+                main={"size": (1280, 960), "format": "RGB888"},
+                queue=False,
+            ))
+            watch_knocks(sensor, args.photo_dir, camera, detector, identify_photo, lcd)
     except KeyboardInterrupt:
         pass
 

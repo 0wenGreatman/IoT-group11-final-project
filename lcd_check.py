@@ -2,6 +2,37 @@
 
 import argparse
 import time
+from contextlib import contextmanager
+
+
+LCD_MESSAGES = {
+    "ready": ("READY", "KNOCK TO START"),
+    "searching": ("LOOK AT CAMERA", "CAPTURING"),
+    "owner": ("ACCESS GRANTED", "PLEASE ENTER"),
+    "visitor": ("VISITOR WAITING", "PLEASE WAIT"),
+    "denied": ("NICE TRY", "ACCESS DENIED"),
+    "no_face": ("PLEASE RETRY", "FACE THE CAMERA"),
+    "unknown": ("PLEASE RETRY", "ONE FACE ONLY"),
+    "error": ("PLEASE RETRY", "CAPTURE FAILED"),
+}
+
+
+@contextmanager
+def open_lcd(address: int):
+    from lcd_driver import LCD
+
+    lcd = LCD(pi_rev=2, i2c_addr=address, backlight=True)
+    try:
+        yield lcd
+    finally:
+        lcd.bus.close()
+
+
+def show_status(lcd, status: str) -> tuple[str, str]:
+    line1, line2 = LCD_MESSAGES[status]
+    lcd.message(line1, 1)
+    lcd.message(line2, 2)
+    return line1, line2
 
 
 def main() -> None:
@@ -13,29 +44,17 @@ def main() -> None:
         parser.error("Choose a device address from the I2C scan")
 
     try:
-        from lcd_driver import LCD
+        with open_lcd(args.address) as lcd:
+            for status in ("owner", "visitor", "denied", "ready"):
+                line1, line2 = show_status(lcd, status)
+                print(f"{line1} / {line2}", flush=True)
+                time.sleep(3)
     except ModuleNotFoundError as exc:
         if exc.name == "lcd_driver":
             parser.exit(1, "Copy the Unit 4 lcd_driver.py into this directory.\n")
         if exc.name == "smbus2":
             parser.exit(1, "Install python3-smbus2 on Raspberry Pi OS.\n")
         raise
-
-    try:
-        lcd = LCD(pi_rev=2, i2c_addr=args.address, backlight=True)
-        try:
-            for line1, line2 in (
-                ("ACCESS GRANTED", "PLEASE ENTER"),
-                ("VISITOR WAITING", "PLEASE WAIT"),
-                ("NICE TRY", "ACCESS DENIED"),
-                ("READY", "KNOCK TO START"),
-            ):
-                lcd.message(line1, 1)
-                lcd.message(line2, 2)
-                print(f"{line1} / {line2}", flush=True)
-                time.sleep(3)
-        finally:
-            lcd.bus.close()
     except KeyboardInterrupt:
         pass
     except OSError as exc:
