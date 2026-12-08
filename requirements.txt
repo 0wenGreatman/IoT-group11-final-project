@@ -1,0 +1,7 @@
+# One file for both the laptop and the Raspberry Pi:
+#   pip install -r requirements.txt
+# The Pi also needs a few apt packages first, see README.md.
+# The Lambda functions need nothing from here (stdlib + built-in boto3).
+paho-mqtt>=2.0
+boto3
+python-dotenv
