@@ -1,6 +1,6 @@
 """Wake the camera on a knock, save a face photo, and optionally identify it.
 
-With --identify --cloud the full door flow runs:
+With --identify --cloud --stepper the full door flow runs:
   owner    -> LCD ACCESS GRANTED, open latch, upload photo + log to S3
   visitor  -> LCD VISITOR WAITING, LINE asks the owner (smart_door_cloud),
               allow -> open latch; deny / timeout / failure -> NICE TRY
@@ -19,10 +19,10 @@ from threading import Event
 from uuid import uuid4
 
 if __package__:
-    from .door_io import DoorIO
+    from .door_io import DoorIO, LatchMotionError
     from .owner_face import DEFAULT_THRESHOLD, MODELS_DIR, OWNER_PROFILE, FaceMatch, FaceModels, load_profile
 else:
-    from door_io import DoorIO
+    from door_io import DoorIO, LatchMotionError
     from owner_face import DEFAULT_THRESHOLD, MODELS_DIR, OWNER_PROFILE, FaceMatch, FaceModels, load_profile
 
 SETTLE_SECONDS = 0.5
@@ -79,6 +79,16 @@ VISITOR_RESULTS = {  # smart_door_cloud.handle_stranger() -> log result
 }
 
 
+def run_latch(event_id: str, door: DoorIO) -> dict:
+    try:
+        return {"latch_opened": door.unlock_then_relock()}
+    except LatchMotionError as exc:
+        print(f"event_id={event_id} latch_error={exc}", file=sys.stderr, flush=True)
+        door.show_status("latch_error")
+        time.sleep(STATUS_SECONDS)
+        return {"latch_opened": exc.opened, "latch_error": str(exc)}
+
+
 def act_on_identity(event_id: str, photo: Path, identity: FaceMatch, cloud, door: DoorIO) -> None:
     ts = int(time.time())
     if identity.score is None:
@@ -88,15 +98,21 @@ def act_on_identity(event_id: str, photo: Path, identity: FaceMatch, cloud, door
 
     if identity.status == "owner":
         door.show_status("owner")
+        latch_details = {"latch_opened": False}
+        latch_done = Event()
         uploader = None
         if cloud is not None:  # upload while the latch is open, not before
             def log_owner() -> None:
                 key = cloud.upload_photo(event_id, photo)
-                cloud.log_event(event_id, "owner", ts, photo_key=key, latch_opened=True, **details)
+                latch_done.wait()
+                cloud.log_event(event_id, "owner", ts, photo_key=key, **latch_details, **details)
 
             uploader = threading.Thread(target=log_owner, daemon=True)
             uploader.start()
-        door.unlock_then_relock()
+        try:
+            latch_details = run_latch(event_id, door)
+        finally:
+            latch_done.set()
         if uploader is not None:
             uploader.join(timeout=15)
 
@@ -111,19 +127,18 @@ def act_on_identity(event_id: str, photo: Path, identity: FaceMatch, cloud, door
         door.show_status("visitor")
         decision = cloud.handle_stranger(event_id, photo, ts)
         print(f"event_id={event_id} decision={decision}", flush=True)
-        opened = decision == "allow"
-        if opened:
+        latch_details = {"latch_opened": False}
+        if decision == "allow":
             door.show_status("owner")
-            door.unlock_then_relock()
+            latch_details = run_latch(event_id, door)
         else:
             door.show_status("denied")
         photo_key = None if decision == "upload_failed" else f"events/{event_id}.jpg"
         cloud.log_event(
             event_id, VISITOR_RESULTS.get(decision, decision), ts,
-            photo_key=photo_key, latch_opened=opened,
-            identity=identity.status, **details,
+            photo_key=photo_key, identity=identity.status, **latch_details, **details,
         )
-        if not opened:
+        if decision != "allow":
             time.sleep(STATUS_SECONDS)
 
 
@@ -201,6 +216,8 @@ def main() -> None:
     parser.add_argument("--identify", action="store_true", help="Compare each photo with the owner profile")
     parser.add_argument("--cloud", action="store_true",
                         help="Ask the owner on LINE for visitors and log face captures to S3")
+    parser.add_argument("--stepper", action="store_true",
+                        help="Drive the 28BYJ-48 latch from its closed starting position")
     parser.add_argument("--lcd-address", type=lambda value: int(value, 0),
                         help="LCD I2C address, for example 0x27 (omit to print only)")
     parser.add_argument("--certs-dir", type=Path, default=Path(__file__).resolve().parents[1] / "certs",
@@ -210,6 +227,8 @@ def main() -> None:
         parser.error("--identify requires --active")
     if args.cloud and not args.identify:
         parser.error("--cloud requires --identify")
+    if args.stepper and not args.identify:
+        parser.error("--stepper requires --identify")
     if args.lcd_address is not None:
         if not args.identify:
             parser.error("--lcd-address requires --identify")
@@ -251,13 +270,13 @@ def main() -> None:
             door = cloud = None
             if args.identify:
                 try:
-                    door = DoorIO(args.lcd_address)
+                    door = DoorIO(args.lcd_address, stepper=args.stepper)
                 except ModuleNotFoundError as exc:
                     if exc.name != "smbus2":
                         raise
                     parser.exit(1, "Install python3-smbus2 on Raspberry Pi OS.\n")
                 except OSError as exc:
-                    parser.exit(1, f"Cannot open I2C LCD at 0x{args.lcd_address:02x}: {exc}\n")
+                    parser.exit(1, f"Cannot initialize door hardware: {exc}\n")
                 devices.callback(door.close)
             if args.cloud:
                 if __package__:

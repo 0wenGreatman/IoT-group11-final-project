@@ -1,14 +1,7 @@
-"""Door hardware used by knock_capture.py: the I2C LCD1602 and the latch servo.
-
-show() prints every message, and also writes it to the LCD when an I2C
-address is given.
-
-unlock_then_relock() is a placeholder until the SG90 latch is wired:
-fill in _open_latch() / _close_latch() with the servo code and keep the
-rest unchanged.
-"""
+"""I2C LCD1602 and optional 28BYJ-48 latch for the door model."""
 
 import time
+from contextlib import ExitStack
 
 if __package__:
     from .lcd_driver import LCD
@@ -26,15 +19,38 @@ LCD_MESSAGES = {
     "no_face": ("PLEASE RETRY", "FACE THE CAMERA"),
     "unknown": ("PLEASE RETRY", "ONE FACE ONLY"),
     "error": ("PLEASE RETRY", "CAPTURE FAILED"),
+    "latch_error": ("LATCH ERROR", "CHECK BOLT"),
 }
 
 
+class LatchMotionError(RuntimeError):
+    def __init__(self, message: str, opened: bool = False) -> None:
+        super().__init__(message)
+        self.opened = opened
+
+
 class DoorIO:
-    def __init__(self, lcd_address: int | None = None, relock_seconds: int = RELOCK_SECONDS) -> None:
+    def __init__(
+        self, lcd_address: int | None = None, relock_seconds: int = RELOCK_SECONDS, *, stepper: bool = False
+    ) -> None:
         self.relock_seconds = relock_seconds
         self.lcd = None
-        if lcd_address is not None:
-            self.lcd = LCD(pi_rev=2, i2c_addr=lcd_address, backlight=True)
+        self._motor = None
+        self._motor_faulted = False
+        with ExitStack() as devices:
+            if lcd_address is not None:
+                self.lcd = LCD(pi_rev=2, i2c_addr=lcd_address, backlight=True)
+                devices.callback(self.lcd.bus.close)
+            if stepper:
+                if __package__:
+                    from . import stepper_test
+                else:
+                    import stepper_test
+
+                self._motor = stepper_test
+                for coil in self._motor.coils:
+                    devices.callback(coil.close)
+            self._devices = devices.pop_all()
 
     # ---------- LCD ----------
 
@@ -52,21 +68,39 @@ class DoorIO:
 
     # ---------- latch ----------
 
-    def _open_latch(self) -> None:
-        # TODO(A): turn the SG90 to the open angle
-        print("[LATCH] open", flush=True)
+    def unlock_then_relock(self) -> bool:
+        """Run the motor from the closed position. Return False in simulation."""
+        if self._motor is None:
+            print("[LATCH] simulated open", flush=True)
+            try:
+                time.sleep(self.relock_seconds)
+            finally:
+                print("[LATCH] simulated close", flush=True)
+            return False
 
-    def _close_latch(self) -> None:
-        # TODO(A): turn the SG90 back to the locked angle
-        print("[LATCH] locked", flush=True)
+        if self._motor_faulted:
+            raise LatchMotionError("Check the bolt position before restarting")
 
-    def unlock_then_relock(self) -> None:
-        self._open_latch()
+        motor = self._motor
+        travel = motor.STEPS_PER_REV // 2
+        self._motor_faulted = True
+        opened = False
         try:
-            time.sleep(self.relock_seconds)
-        finally:
-            self._close_latch()
+            try:
+                motor.step(-travel)
+                opened = True
+                try:
+                    print("[LATCH] open travel complete", flush=True)
+                    time.sleep(self.relock_seconds)
+                finally:
+                    motor.step(travel)
+            finally:
+                motor.release()
+        except Exception as exc:
+            raise LatchMotionError(f"Stepper cycle failed: {exc}", opened=opened) from exc
+        self._motor_faulted = False
+        print("[LATCH] close travel complete", flush=True)
+        return True
 
     def close(self) -> None:
-        if self.lcd is not None:
-            self.lcd.bus.close()
+        self._devices.close()

@@ -15,7 +15,8 @@ SW-420 偵測敲門後，Raspberry Pi 拍照並在本機辨識。辨識為主人
 │  ├─ knock_capture.py     主程式：敲門 → 拍照 → 辨識 → 開門／詢問主人
 │  ├─ owner_face.py        主人人臉註冊與比對（YuNet + SFace）
 │  ├─ smart_door_cloud.py  連 AWS：上傳照片、發 lock/event、等 lock/cmd、寫紀錄
-│  ├─ door_io.py           LCD 顯示與門閂（SG90）控制
+│  ├─ door_io.py           LCD 顯示與門閂（28BYJ-48＋ULN2003）控制
+│  ├─ stepper_test.py      步進馬達接線、半步序列與桌面測試
 │  ├─ lcd_driver.py        LCD1602 的 I2C 驅動
 │  ├─ lcd_check.py         LCD 測試
 │  └─ capture_photo.py     相機測試
@@ -117,13 +118,16 @@ python pi/owner_face.py enroll owner1.jpg owner2.jpg owner3.jpg
 # Pi：本機辨識與 LCD 提示
 python pi/knock_capture.py --active high --identify --lcd-address 0x27
 
+# Pi：本機辨識、LCD 與實體門閂
+python pi/knock_capture.py --active high --identify --lcd-address 0x27 --stepper
+
 # Pi：正式運作
-python pi/knock_capture.py --active high --identify --cloud --lcd-address 0x27
+python pi/knock_capture.py --active high --identify --cloud --lcd-address 0x27 --stepper
 ```
 
 `--active` 與 `--lcd-address` 依實測調整。
 
-目前 `door_io.py` 的 SG90 開鎖與上鎖方法會印出模擬訊息。實體門閂動作需要接上硬體並完成控制程式。
+使用 `--stepper` 前，先讓模型門關好並確認插銷已扣住。門閂沿用 `stepper_test.py` 的行程，反轉退出插銷、停 8 秒，再正轉扣回。馬達依步數控制，開關位置請目視確認。遇到 `LATCH ERROR` 時確認插銷位置，再從扣住的位置重啟。省略 `--stepper` 時，程式會在終端機顯示模擬動作。
 
 ## MQTT 介面
 
