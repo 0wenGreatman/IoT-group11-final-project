@@ -1,6 +1,6 @@
 # IoT Group 11 — 敲門人臉辨識門禁系統
 
-SW-420 偵測敲門 → Raspberry Pi 拍照並在本機辨識。主人直接開門；訪客的照片經 AWS 推播到主人的 LINE，主人按「允許」才開門，「拒絕」或 300 秒沒回應則顯示拒絕訊息。照片與每次敲門的紀錄存放在 S3。
+SW-420 偵測敲門後，Raspberry Pi 拍照並在本機辨識。辨識為主人時直接進入開門流程。訪客的照片經 AWS 推播到主人的 LINE，主人按「允許」才進入開門流程，按「拒絕」或 300 秒沒回應則顯示拒絕訊息。啟用雲端模式後，拍到人臉的事件會將照片與結果上傳到 S3。
 
 ## 資料夾結構
 
@@ -16,6 +16,7 @@ SW-420 偵測敲門 → Raspberry Pi 拍照並在本機辨識。主人直接開�
 │  ├─ owner_face.py        主人人臉註冊與比對（YuNet + SFace）
 │  ├─ smart_door_cloud.py  連 AWS：上傳照片、發 lock/event、等 lock/cmd、寫紀錄
 │  ├─ door_io.py           LCD 顯示與門閂（SG90）控制
+│  ├─ lcd_driver.py        LCD1602 的 I2C 驅動
 │  ├─ lcd_check.py         LCD 測試
 │  └─ capture_photo.py     相機測試
 ├─ tools/                  在筆電上執行的測試工具
@@ -93,7 +94,7 @@ python -c "import cv2; print(cv2.__version__)"   # owner_face.py 需要 4.8 以�
 # 低於 4.8 時：pip install "opencv-python-headless>=4.8"
 ```
 
-另外需要：Unit 4 的 `lcd_driver.py` 放進 `pi/`；YuNet、SFace 模型放進 `pi/models/`（`yunet.onnx`、`sface.onnx`）。
+請將 YuNet、SFace 模型放進 `pi/models/`（`yunet.onnx`、`sface.onnx`）。LCD 驅動已隨專案放在 `pi/lcd_driver.py`。
 
 ## 執行（一律在 repo 根目錄）
 
@@ -105,14 +106,24 @@ python tools/test_pi_cloud.py photo.jpg --loop      # Enter = 一次敲門，q �
 # 筆電：測試 IoT Core 收發
 python tools/mqtt_test.py
 
+# Pi：測試相機、LCD 與敲門感測器
+python pi/capture_photo.py test.jpg
+python pi/lcd_check.py --address 0x27
+python pi/knock_capture.py --probe
+
 # Pi：主人人臉註冊
 python pi/owner_face.py enroll owner1.jpg owner2.jpg owner3.jpg
+
+# Pi：本機辨識與 LCD 提示
+python pi/knock_capture.py --active high --identify --lcd-address 0x27
 
 # Pi：正式運作
 python pi/knock_capture.py --active high --identify --cloud --lcd-address 0x27
 ```
 
-`--active`、`--lcd-address` 依實測調整；`python pi/knock_capture.py --probe` 可先看 SW-420 的電位。
+`--active` 與 `--lcd-address` 依實測調整。根目錄的四支同名腳本會轉呼叫 `pi/` 內的程式。
+
+目前 `door_io.py` 的 SG90 開鎖與上鎖方法會印出模擬訊息。實體門閂動作需要接上硬體並完成控制程式。
 
 ## MQTT 介面
 
@@ -121,7 +132,7 @@ python pi/knock_capture.py --active high --identify --cloud --lcd-address 0x27
 | `lock/event` | Pi → 雲端 | `{"event_id", "type": "stranger", "s3_key": "events/<id>.jpg", "ts"}` |
 | `lock/cmd` | 雲端 → Pi | `{"event_id", "action": "allow" \| "deny"}` |
 
-S3 每次敲門產生 `events/<event_id>.jpg` 與 `events/<event_id>.json`（`result`：owner、allowed、denied、timeout、upload_failed、publish_failed）。
+雲端模式的照片存為 `events/<event_id>.jpg`，結果存為 `events/<event_id>.json`。`result` 可能為 `owner`、`allowed`、`denied`、`timeout`、`upload_failed` 或 `publish_failed`。
 
 ## 不可上傳到 git
 
