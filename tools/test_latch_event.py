@@ -5,10 +5,13 @@ import json
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from queue import Queue
+from threading import Lock
+from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 from pi.door_io import DoorIO
-from pi.knock_capture import act_on_identity
+from pi.knock_capture import act_on_identity, make_decision_handler
 from pi.owner_face import FaceMatch
 from pi.smart_door_cloud import SmartDoorCloud
 from tools.test_pi_cloud import one_knock
@@ -27,38 +30,61 @@ class LatchEventTests(unittest.TestCase):
         self.cloud.bucket = "fake-bucket"
         self.cloud.upload_retries = 0
         self.cloud.s3 = Mock()
+        self.cloud.decision_timeout = 300
+        self.cloud.push_cooldown = 0
+        self.cloud.on_decision = make_decision_handler(self.cloud, self.door)
+        self.cloud._lock = Lock()
+        self.cloud._pending = {}
+        self.cloud._waiters = {}
+        self.cloud._last_push = 0
+        self.cloud._decisions = Queue()
+        self.cloud._publish = Mock(return_value=True)
         self.photo = Path("dry-run.jpg")
         self.event_id = "test-event"
+
+    def submit_visitor(self, event_id):
+        identity = FaceMatch("visitor", 0.65, score=0.32)
+        act_on_identity(event_id, self.photo, identity, self.cloud, self.door)
+
+    def receive_decision(self, event_id, decision):
+        message = SimpleNamespace(
+            topic="lock/cmd", payload=json.dumps({"event_id": event_id, "action": decision}).encode()
+        )
+        self.cloud._on_message(None, None, message)
 
     def run_event(self, decision=None):
         if decision is None:
             identity = FaceMatch("owner", 0.65, score=0.71)
+            act_on_identity(self.event_id, self.photo, identity, self.cloud, self.door)
         else:
-            identity = FaceMatch("visitor", 0.65, score=0.32)
+            self.cloud.s3.upload_file.side_effect = OSError("upload failed") if decision == "upload_failed" else None
+            self.cloud._publish.return_value = decision != "publish_failed"
+            self.submit_visitor(self.event_id)
 
-            def handle_stranger(event_id, photo, ts):
-                if decision != "upload_failed":
-                    self.cloud.upload_photo(event_id, photo)
-                return decision
+            if decision in ("allow", "deny", "timeout"):
+                self.cloud.s3.put_object.assert_not_called()
+                self.assertEqual(self.cloud.pending_count, 1)
+                if decision == "timeout":
+                    self.cloud._pending[self.event_id]["deadline"] = 0
+                    self.cloud._stop = Mock()
+                    self.cloud._stop.wait.side_effect = [False, True]
+                    self.cloud._watch_timeouts()
+                else:
+                    self.receive_decision(self.event_id, decision)
+                self.cloud.on_decision(*self.cloud._decisions.get_nowait())
+            self.assertEqual(self.cloud.pending_count, 0)
 
-            self.cloud.handle_stranger = Mock(side_effect=handle_stranger)
-
-        act_on_identity(self.event_id, self.photo, identity, self.cloud, self.door)
         self.cloud.s3.put_object.assert_called_once()
         write = self.cloud.s3.put_object.call_args.kwargs
         self.assertEqual(write["Key"], f"events/{self.event_id}.json")
         record = json.loads(write["Body"])
         self.assertEqual(record["event_id"], self.event_id)
         self.assertEqual(record["threshold"], 0.65)
-        if decision == "upload_failed":
-            self.cloud.s3.upload_file.assert_not_called()
-            self.assertIsNone(record["photo"])
-        else:
-            photo_key = f"events/{self.event_id}.jpg"
-            self.cloud.s3.upload_file.assert_called_once_with(
-                str(self.photo), self.cloud.bucket, photo_key, ExtraArgs={"ContentType": "image/jpeg"}
-            )
-            self.assertEqual(record["photo"], photo_key)
+        photo_key = f"events/{self.event_id}.jpg"
+        self.cloud.s3.upload_file.assert_called_once_with(
+            str(self.photo), self.cloud.bucket, photo_key, ExtraArgs={"ContentType": "image/jpeg"}
+        )
+        self.assertEqual(record["photo"], None if decision == "upload_failed" else photo_key)
         return record
 
     def assert_motion(self, record, opened, relocked, stage=None):
@@ -78,6 +104,41 @@ class LatchEventTests(unittest.TestCase):
         self.assertEqual(record["result"], "allowed")
         self.assert_motion(record, True, True)
         self.assertEqual(self.motor.method_calls, [call.step(-2048), call.step(2048), call.release()])
+
+    def test_owner_can_open_with_visitors_pending_and_only_first_reply_is_used(self):
+        self.submit_visitor("first")
+        self.submit_visitor("second")
+        self.assertEqual(self.cloud.pending_count, 2)
+        self.cloud.s3.put_object.assert_not_called()
+        self.assertEqual(self.motor.method_calls, [])
+
+        self.cloud.s3.reset_mock()
+        self.assert_motion(self.run_event(), True, True)
+        self.assertEqual(self.cloud.pending_count, 2)
+
+        self.receive_decision("second", "allow")
+        self.receive_decision("second", "deny")
+        self.cloud.on_decision(*self.cloud._decisions.get_nowait())
+        self.assertTrue(self.cloud._decisions.empty())
+        self.assertEqual(self.cloud.pending_count, 1)
+        record = json.loads(self.cloud.s3.put_object.call_args.kwargs["Body"])
+        self.assertEqual(record["event_id"], "second")
+        self.assertEqual(record["result"], "allowed")
+        self.assert_motion(record, True, True)
+
+    def test_cooldown_logs_without_upload_or_motor_action(self):
+        self.cloud.push_cooldown = 30
+        self.submit_visitor("first")
+        self.submit_visitor("second")
+        self.assertEqual(self.cloud.pending_count, 1)
+        self.cloud.s3.upload_file.assert_called_once()
+        self.cloud.s3.put_object.assert_called_once()
+        self.assertEqual(self.motor.method_calls, [])
+        record = json.loads(self.cloud.s3.put_object.call_args.kwargs["Body"])
+        self.assertEqual(record["event_id"], "second")
+        self.assertEqual(record["result"], "cooldown")
+        self.assertIsNone(record["photo"])
+        self.assert_motion(record, False, False)
 
     def test_visitor_without_allow_does_not_run_motor(self):
         for decision, result in (("deny", "denied"), ("timeout", "timeout"),

@@ -1,6 +1,6 @@
 # IoT Group 11 — 敲門人臉辨識門禁系統
 
-SW-420 偵測敲門後，Raspberry Pi 4 喚醒相機，偵測到人臉才拍照，並以 Pi 的 CPU 執行 YuNet／SFace 辨識，實機採用 `0.650` 門檻。辨識為主人時直接進入開門流程。訪客的照片經 AWS 推播到主人的 LINE，主人按「允許」才進入開門流程，按「拒絕」或 300 秒沒回應則顯示拒絕訊息，插銷保持扣住。啟用雲端模式後，拍到人臉的事件會將照片與結果上傳到 S3。
+SW-420 偵測敲門後，Raspberry Pi 4 喚醒相機，偵測到人臉才拍照，並以 Pi 的 CPU 執行 YuNet／SFace 辨識，實機採用 `0.650` 門檻。辨識為主人時直接進入開門流程。訪客的照片經 AWS 推播到主人的 LINE，以系統收到的第一筆審核回覆為準。按「允許」才會替該訪客開門，按「拒絕」或 300 秒沒回覆則顯示拒絕訊息。等待審核期間 Pi 仍可處理新的敲門，兩次訪客推播預設間隔至少 30 秒。
 
 展示門的實際致動器是 28BYJ-48 步進馬達與 ULN2003 驅動板。提案曾列 SG90 與 NCS2，實作差異與驗收狀態見[交付說明](docs/交付說明.md)。
 
@@ -17,7 +17,7 @@ SW-420 偵測敲門後，Raspberry Pi 4 喚醒相機，偵測到人臉才拍照�
 │  ├─ knock_capture.py     主程式：敲門 → 拍照 → 辨識 → 開門／詢問主人
 │  ├─ camera_preview.py    Demo 的瀏覽器即時相機預覽
 │  ├─ owner_face.py        主人人臉註冊與比對（YuNet + SFace）
-│  ├─ smart_door_cloud.py  連 AWS：上傳照片、發 lock/event、等 lock/cmd、寫紀錄
+│  ├─ smart_door_cloud.py  連 AWS：上傳照片、處理非同步審核、寫事件紀錄
 │  ├─ door_io.py           LCD 顯示與門閂（28BYJ-48＋ULN2003）控制
 │  ├─ stepper_test.py      步進馬達接線、半步序列與桌面測試
 │  ├─ lcd_driver.py        LCD1602 的 I2C 驅動
@@ -169,10 +169,11 @@ AWS_PROFILE=smart-door python knock_capture.py \
 
 | Topic | 方向 | 內容 |
 |---|---|---|
-| `lock/event` | Pi → 雲端 | `{"event_id", "type": "stranger", "s3_key": "events/<id>.jpg", "ts"}` |
+| `lock/event` | Pi → 雲端 | 訪客審核請求含 `event_id`、`type: stranger`、`s3_key`、`ts`、`deadline` |
+| `lock/event` | Pi → 雲端 | 逾時通知含 `event_id`、`type: timeout`、`ts` |
 | `lock/cmd` | 雲端 → Pi | `{"event_id", "action": "allow" \| "deny"}` |
 
-雲端模式的照片存為 `events/<event_id>.jpg`，結果存為 `events/<event_id>.json`。`result` 可能為 `owner`、`allowed`、`denied`、`timeout`、`upload_failed` 或 `publish_failed`。
+雲端模式上傳的照片存為 `events/<event_id>.jpg`，結果存為 `events/<event_id>.json`。`result` 可能為 `owner`、`allowed`、`denied`、`timeout`、`upload_failed`、`publish_failed` 或 `cooldown`。冷卻期間的訪客事件只寫入結果，`photo` 為 `null`。
 
 `latch_opened` 與 `latch_relocked` 分別表示退出與扣回的步進指令是否完成。馬達錯誤另記 `latch_error_stage` 與 `latch_error`，開門結果與機械位置仍以現場目視驗收為準。拒絕、逾時和無馬達模擬的兩個行程欄位皆為 `false`。舊事件可能只有 `latch_opened`。
 

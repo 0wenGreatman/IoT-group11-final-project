@@ -1,19 +1,29 @@
 """smart-door-push
 
-Triggered by the IoT Rule on topic `lock/event`.
-Expected event (the MQTT payload published by the Pi):
-  {"event_id": "<uuid>", "type": "stranger", "s3_key": "events/<id>.jpg", "ts": 1764567890}
+Triggered by the IoT Rule on topic `lock/event` (the MQTT payload published by the Pi).
 
-Sends the owner two LINE messages in one push:
-  1. the visitor photo (presigned S3 URL)
-  2. a confirm template with Allow / Deny postback buttons
+  {"event_id": "<id>", "type": "stranger", "s3_key": "events/<id>.jpg", "ts": 1764567890,
+   "deadline": 1764568190}
+    -> every owner gets two LINE messages in one send:
+       1. the visitor photo (presigned S3 URL)
+       2. a confirm template with Allow / Deny postback buttons
+
+  {"event_id": "<id>", "type": "timeout", "ts": 1764567890}
+    -> every owner gets a text: nobody answered within TIMEOUT_SEC, the door stays locked
+
+Other types are ignored.
+
+`deadline` is the Pi's own cut-off. The buttons expire DEADLINE_MARGIN seconds
+before it, so an answer that LINE accepts always reaches the Pi in time and the
+phone never says "open" for a knock the Pi has already timed out.
 
 Environment variables:
   LINE_CHANNEL_ACCESS_TOKEN
-  LINE_OWNER_USER_ID
+  LINE_OWNER_USER_IDS   comma-separated LINE user IDs (LINE_OWNER_USER_ID also accepted)
   S3_BUCKET
   URL_EXPIRES   (optional, seconds, default 600)
-  TIMEOUT_SEC   (optional, seconds the owner has to answer, default 300)
+  TIMEOUT_SEC   (optional, fallback when an event has no deadline, default 300)
+  DEADLINE_MARGIN (optional, seconds the buttons close before the Pi's deadline, default 5)
 """
 
 import json
@@ -28,9 +38,14 @@ from botocore.config import Config
 REGION = os.environ.get("AWS_REGION", "ap-southeast-2")
 BUCKET = os.environ["S3_BUCKET"]
 TOKEN = os.environ["LINE_CHANNEL_ACCESS_TOKEN"]
-OWNER = os.environ["LINE_OWNER_USER_ID"]
+OWNERS = [
+    uid.strip()
+    for uid in (os.environ.get("LINE_OWNER_USER_IDS") or os.environ["LINE_OWNER_USER_ID"]).split(",")
+    if uid.strip()
+]
 URL_EXPIRES = int(os.environ.get("URL_EXPIRES", "600"))
 TIMEOUT_SEC = int(os.environ.get("TIMEOUT_SEC", "300"))
+DEADLINE_MARGIN = int(os.environ.get("DEADLINE_MARGIN", "5"))
 
 # Regional endpoint + SigV4 so the URL points straight at the Sydney bucket
 # (no redirect from the global endpoint, which LINE's fetcher may not follow).
@@ -42,6 +57,11 @@ s3 = boto3.client(
 )
 
 
+def taipei_time(ts: int) -> str:
+    # Lambda runs in UTC; show Taiwan time (UTC+8) to the owners.
+    return time.strftime("%m/%d %H:%M", time.gmtime(ts + 8 * 3600))
+
+
 def presign(key: str) -> str:
     return s3.generate_presigned_url(
         "get_object",
@@ -50,10 +70,8 @@ def presign(key: str) -> str:
     )
 
 
-def build_messages(image_url: str, event_id: str, ts: int) -> list:
-    exp = int(time.time()) + TIMEOUT_SEC
-    # Lambda runs in UTC; show Taiwan time (UTC+8) to the owner.
-    when = time.strftime("%m/%d %H:%M", time.gmtime(ts + 8 * 3600))
+def visitor_messages(image_url: str, event_id: str, ts: int, deadline: int) -> list:
+    exp = deadline - DEADLINE_MARGIN
     return [
         {
             "type": "image",
@@ -65,7 +83,7 @@ def build_messages(image_url: str, event_id: str, ts: int) -> list:
             "altText": "叩叩！有人在敲門",
             "template": {
                 "type": "confirm",
-                "text": f"叩叩！有人在敲門\n{when}，要開門嗎？",
+                "text": f"叩叩！有人在敲門\n{taipei_time(ts)}，要開門嗎？",
                 "actions": [
                     {
                         "type": "postback",
@@ -85,11 +103,24 @@ def build_messages(image_url: str, event_id: str, ts: int) -> list:
     ]
 
 
-def line_push(messages: list) -> tuple:
-    body = json.dumps({"to": OWNER, "messages": messages}).encode("utf-8")
+def timeout_messages(ts: int, deadline: int | None) -> list:
+    seconds = (deadline - ts) if deadline else TIMEOUT_SEC
+    minutes = max(1, round(seconds / 60))
+    return [{
+        "type": "text",
+        "text": f"{taipei_time(ts)} 的敲門已超過 {minutes} 分鐘沒有人回應，門維持上鎖。",
+    }]
+
+
+def line_send(messages: list) -> tuple:
+    """push to one owner, multicast to several (each recipient counts toward the quota)."""
+    if len(OWNERS) == 1:
+        url, body = "https://api.line.me/v2/bot/message/push", {"to": OWNERS[0], "messages": messages}
+    else:
+        url, body = "https://api.line.me/v2/bot/message/multicast", {"to": OWNERS, "messages": messages}
     req = urllib.request.Request(
-        "https://api.line.me/v2/bot/message/push",
-        data=body,
+        url,
+        data=json.dumps(body).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {TOKEN}",
@@ -105,22 +136,28 @@ def line_push(messages: list) -> tuple:
 
 def lambda_handler(event, context):
     print("event:", json.dumps(event, ensure_ascii=False))
-
     event_id = event.get("event_id")
-    s3_key = event.get("s3_key")
-    if not event_id or not s3_key:
-        print("missing event_id or s3_key, skip")
-        return {"ok": False, "reason": "missing event_id or s3_key"}
+    kind = event.get("type")
+    ts = int(event.get("ts") or time.time())
+    deadline = int(event["deadline"]) if event.get("deadline") else None
+    if not event_id:
+        print("missing event_id, skip")
+        return {"ok": False, "reason": "missing event_id"}
 
-    if event.get("type") != "stranger":
-        print("not a stranger event, skip")
+    if kind == "stranger":
+        s3_key = event.get("s3_key")
+        if not s3_key:
+            print("missing s3_key, skip")
+            return {"ok": False, "reason": "missing s3_key"}
+        url = presign(s3_key)
+        print(f"presigned URL length: {len(url)}")
+        messages = visitor_messages(url, event_id, ts, deadline or int(time.time()) + TIMEOUT_SEC)
+    elif kind == "timeout":
+        messages = timeout_messages(ts, deadline)
+    else:
+        print(f"type {kind!r} not handled, skip")
         return {"ok": True, "skipped": True}
 
-    url = presign(s3_key)
-    print(f"presigned URL length: {len(url)}")
-    print("presigned URL:", url)
-
-    ts = int(event.get("ts") or time.time())
-    status, text = line_push(build_messages(url, event_id, ts))
-    print("LINE push:", status, text)
+    status, text = line_send(messages)
+    print(f"LINE send to {len(OWNERS)} owner(s):", status, text)
     return {"ok": status == 200, "status": status, "event_id": event_id}

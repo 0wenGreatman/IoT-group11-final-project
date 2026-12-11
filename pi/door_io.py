@@ -1,5 +1,6 @@
 """I2C LCD1602 and optional 28BYJ-48 latch for the door model."""
 
+import threading
 import time
 from contextlib import ExitStack
 
@@ -40,6 +41,7 @@ class DoorIO:
         self.relock_seconds = relock_seconds
         self.lcd = None
         self._motor = None
+        self._latch = threading.Lock()  # the knock loop and the decision worker share the latch
         self._motor_faulted = False
         with ExitStack() as devices:
             if lcd_address is not None:
@@ -73,6 +75,11 @@ class DoorIO:
     # ---------- latch ----------
 
     def unlock_then_relock(self) -> bool:
+        """One latch cycle at a time (the knock loop and the decision worker share it)."""
+        with self._latch:
+            return self._unlock_then_relock()
+
+    def _unlock_then_relock(self) -> bool:
         """Return True when both step commands finish, or False in simulation."""
         if self._motor is None:
             print("[LATCH] simulated open", flush=True)

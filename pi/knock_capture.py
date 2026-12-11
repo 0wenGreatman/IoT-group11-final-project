@@ -2,9 +2,12 @@
 
 With --identify --cloud --stepper the full door flow runs:
   owner    -> LCD ACCESS GRANTED, open latch, upload photo + log to S3
-  visitor  -> LCD VISITOR WAITING, LINE asks the owner (smart_door_cloud),
-              allow -> open latch; deny / timeout / failure -> NICE TRY
+  visitor  -> LCD VISITOR WAITING, LINE asks the owners (smart_door_cloud) and the
+              knock loop goes on; the answer arrives later:
+              allow -> open latch; deny / timeout -> NICE TRY (owners get a timeout notice)
 Anything that is not the owner (including multiple faces) counts as a visitor.
+While a visitor waits, the owner can still knock and come in, and another
+visitor can be sent to LINE (after the push cooldown).
 """
 
 import argparse
@@ -75,7 +78,7 @@ def capture_face(camera, detector, output: Path, *, camera_running: bool = False
             camera.stop()
 
 
-VISITOR_RESULTS = {  # smart_door_cloud.handle_stranger() -> log result
+VISITOR_RESULTS = {  # owner decision or request failure -> log result
     "allow": "allowed",
     "deny": "denied",
     "timeout": "timeout",
@@ -101,6 +104,35 @@ def run_latch(event_id: str, door: DoorIO) -> dict:
     if completed:
         print(f"event_id={event_id} latch_opened=true latch_relocked=true", flush=True)
     return {"latch_opened": completed, "latch_relocked": completed}
+
+
+def idle_screen(cloud, door: DoorIO) -> None:
+    """READY, unless a visitor is still waiting for the owners."""
+    if cloud is not None and cloud.pending_count:
+        door.show_status("visitor")
+    else:
+        door.show_status("ready")
+
+
+def make_decision_handler(cloud, door: DoorIO):
+    """Called by SmartDoorCloud on its worker thread when the owners answer or time runs out."""
+    def on_decision(event_id: str, decision: str, info: dict) -> None:
+        print(f"event_id={event_id} decision={decision}", flush=True)
+        latch_details = {}
+        if decision == "allow":
+            door.show_status("owner")
+            latch_details = run_latch(event_id, door)
+        else:
+            door.show_status("denied")
+        cloud.log_event(
+            event_id, VISITOR_RESULTS.get(decision, decision), info["ts"],
+            photo_key=info["photo_key"], **latch_details, **info.get("extra", {}),
+        )
+        if decision != "allow":
+            time.sleep(STATUS_SECONDS)
+        idle_screen(cloud, door)
+
+    return on_decision
 
 
 def act_on_identity(event_id: str, photo: Path, identity: FaceMatch, cloud, door: DoorIO) -> None:
@@ -137,23 +169,21 @@ def act_on_identity(event_id: str, photo: Path, identity: FaceMatch, cloud, door
         door.show_status(status)
         time.sleep(STATUS_SECONDS)
 
-    else:  # visitor, multiple faces, or unreadable face -> ask the owner
-        door.show_status("visitor")
-        decision = cloud.handle_stranger(event_id, photo, ts)
-        print(f"event_id={event_id} decision={decision}", flush=True)
-        latch_details = {}
-        if decision == "allow":
-            door.show_status("owner")
-            latch_details = run_latch(event_id, door)
-        else:
-            door.show_status("denied")
-        photo_key = None if decision == "upload_failed" else f"events/{event_id}.jpg"
+    else:  # visitor, multiple faces, or unreadable face -> ask the owners, don't wait here
+        status = cloud.request_owner(event_id, photo, ts, identity=identity.status, **details)
+        print(f"event_id={event_id} request={status}", flush=True)
+        if status in ("sent", "cooldown"):
+            door.show_status("visitor")
+            if status == "cooldown":  # a request went out moments ago; just record this knock
+                cloud.log_event(event_id, "cooldown", ts, identity=identity.status, **details)
+            return  # the answer arrives later in make_decision_handler()
+        door.show_status("denied")
         cloud.log_event(
-            event_id, VISITOR_RESULTS.get(decision, decision), ts,
-            photo_key=photo_key, identity=identity.status, **latch_details, **details,
+            event_id, VISITOR_RESULTS.get(status, status), ts,
+            photo_key=None if status == "upload_failed" else f"events/{event_id}.jpg",
+            identity=identity.status, **details,
         )
-        if decision != "allow":
-            time.sleep(STATUS_SECONDS)
+        time.sleep(STATUS_SECONDS)
 
 
 def capture_knock(
@@ -192,11 +222,12 @@ def watch_knocks(
     triggered = Event()
     sensor.when_activated = triggered.set
     if door is not None:
-        door.show_status("ready")
+        idle_screen(cloud, door)
 
     while True:
-        # Knocks during processing (incl. the up-to-300 s wait for the owner)
-        # only set the event again; it is cleared below, so they are ignored.
+        # Knocks during processing (camera search, an open latch) only set the
+        # event again; it is cleared below, so they are ignored. Waiting for the
+        # owners does not block this loop.
         print("Ready for a knock", flush=True)
         triggered.wait()
         if door is not None:
@@ -214,7 +245,7 @@ def watch_knocks(
         time.sleep(SETTLE_SECONDS)
         triggered.clear()
         if door is not None:
-            door.show_status("ready")
+            idle_screen(cloud, door)
 
 
 def main() -> None:
@@ -309,6 +340,7 @@ def main() -> None:
                     from smart_door_cloud import SmartDoorCloud
 
                 cloud = SmartDoorCloud(certs_dir=args.certs_dir)
+                cloud.on_decision = make_decision_handler(cloud, door)
                 devices.callback(cloud.close)
 
             camera = Picamera2()

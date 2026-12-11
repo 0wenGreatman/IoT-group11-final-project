@@ -48,7 +48,8 @@ def main() -> None:
     if not args.photo.is_file():
         parser.error(f"photo not found: {args.photo}")
 
-    cloud = SmartDoorCloud(client_id="smart-door-laptop", decision_timeout=args.timeout)
+    cloud = SmartDoorCloud(client_id="smart-door-laptop", decision_timeout=args.timeout,
+                           push_cooldown=0)
     try:
         if not args.loop:
             one_knock(cloud, args.photo)
