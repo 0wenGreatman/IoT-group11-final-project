@@ -5,7 +5,8 @@ With --identify --cloud --stepper the full door flow runs:
   visitor  -> LCD VISITOR WAITING, LINE asks the owners (smart_door_cloud) and the
               knock loop goes on; the answer arrives later:
               allow -> open latch; deny / timeout -> NICE TRY (owners get a timeout notice)
-Anything that is not the owner (including multiple faces) counts as a visitor.
+A visitor or several faces count as a visitor. A photo in which the face model
+finds no face (or cannot read it) is a false trigger: not sent, not logged.
 While a visitor waits, the owner can still knock and come in, and another
 visitor can be sent to LINE (after the push cooldown).
 """
@@ -77,6 +78,9 @@ def capture_face(camera, detector, output: Path, *, camera_running: bool = False
         if not camera_running:
             camera.stop()
 
+
+# Face-model results that mean "nobody usable in the photo": never sent to LINE.
+NOT_A_FACE = {"no_face", "unreadable_photo"}
 
 VISITOR_RESULTS = {  # owner decision or request failure -> log result
     "allow": "allowed",
@@ -162,6 +166,14 @@ def act_on_identity(event_id: str, photo: Path, identity: FaceMatch, cloud, door
         if uploader is not None:
             uploader.join(timeout=15)
 
+    elif identity.status == "unknown" and identity.reason in NOT_A_FACE:
+        # The quick camera check thought it saw a face, but the face model found
+        # none (or could not read the photo): a false trigger, so don't bother
+        # the owners on LINE and don't log it, same as a knock with no face at all.
+        print(f"event_id={event_id} not sent: {identity.reason}", flush=True)
+        door.show_status("no_face" if identity.reason == "no_face" else "error")
+        time.sleep(STATUS_SECONDS)
+
     elif cloud is None:
         status = "denied"
         if identity.status == "unknown":
@@ -169,7 +181,7 @@ def act_on_identity(event_id: str, photo: Path, identity: FaceMatch, cloud, door
         door.show_status(status)
         time.sleep(STATUS_SECONDS)
 
-    else:  # visitor, multiple faces, or unreadable face -> ask the owners, don't wait here
+    else:  # visitor or multiple faces -> ask the owners, don't wait here
         status = cloud.request_owner(event_id, photo, ts, identity=identity.status, **details)
         print(f"event_id={event_id} request={status}", flush=True)
         if status in ("sent", "cooldown"):
