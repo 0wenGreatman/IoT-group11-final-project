@@ -35,7 +35,7 @@ def one_knock(cloud: SmartDoorCloud, photo: Path) -> None:
     cloud.log_event(
         event_id, RESULTS.get(decision, decision), ts,
         photo_key=None if decision == "upload_failed" else f"events/{event_id}.jpg",
-        latch_opened=decision == "allow", identity="visitor", source="laptop-test",
+        identity="visitor", source="laptop-test",
     )
 
 
