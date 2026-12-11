@@ -3,16 +3,29 @@
 One SmartDoorCloud object is created when the program starts. It keeps a single
 MQTT connection to AWS IoT Core open and subscribes to `lock/cmd`.
 
-Visitor flow, handle_stranger(event_id, photo):
+Visitor flow, request_owner(event_id, photo) -- does NOT block:
   1. upload the photo to s3://<bucket>/events/<event_id>.jpg   (retried)
-  2. publish {"event_id", "type": "stranger", "s3_key", "ts"} to `lock/event`
-     -> IoT Rule -> Lambda smart-door-push -> LINE photo + Allow/Deny buttons
-  3. wait for `lock/cmd` with the same event_id
-     -> "allow" / "deny", or "timeout" after DECISION_TIMEOUT seconds
-  Returns "allow", "deny", "timeout", "upload_failed" or "publish_failed".
+  2. remember the event as pending (deadline = now + DECISION_TIMEOUT)
+  3. publish {"event_id", "type": "stranger", "s3_key", "ts", "deadline"} to `lock/event`
+     -> IoT Rule -> Lambda smart-door-push -> LINE photo + Allow / Deny buttons.
+     The buttons stop working a few seconds BEFORE this deadline, so any answer
+     LINE accepts still reaches the Pi in time.
+  Returns "sent", "cooldown", "upload_failed" or "publish_failed".
 
-Only a command whose event_id matches the visitor currently waiting is used,
-and only once. Anything else on `lock/cmd` is ignored.
+Several visitors can be pending at once, so the knock loop keeps running
+(the owner can still come in while a visitor waits).
+
+Decisions arrive later and are handed to on_decision(event_id, decision, info)
+on a worker thread, one at a time:
+  - `lock/cmd` with a pending event_id -> "allow" / "deny" (used once, then forgotten)
+  - no answer before the deadline       -> "timeout"; the Pi also publishes
+    {"event_id", "type": "timeout", "ts"} to `lock/event` so the owners get a LINE notice
+Commands for unknown, finished or expired event_ids are ignored.
+
+PUSH_COOLDOWN: after a LINE request is sent, another visitor knock within this
+many seconds does not send a second request (saves the LINE message quota).
+
+handle_stranger(event_id, photo) is the old blocking call, kept for tools/test_pi_cloud.py.
 
 log_event(...) writes one JSON record per knock to events/<event_id>.json.
 
@@ -25,6 +38,7 @@ Credentials (both live outside git, see README.md):
 """
 
 import json
+import queue
 import ssl
 import threading
 import time
@@ -47,8 +61,9 @@ REGION = "ap-southeast-2"
 BUCKET = "iot-smart-door"
 EVENT_TOPIC = "lock/event"
 CMD_TOPIC = "lock/cmd"
-DECISION_TIMEOUT = 300  # seconds the owner has to answer on LINE
+DECISION_TIMEOUT = 300  # seconds the owners have to answer on LINE
 UPLOAD_RETRIES = 2      # extra attempts after the first upload failure
+PUSH_COOLDOWN = 30      # seconds before another visitor knock sends a new LINE request
 TAIPEI = timezone(timedelta(hours=8))
 
 
@@ -62,6 +77,8 @@ class SmartDoorCloud:
         region: str = REGION,
         decision_timeout: int = DECISION_TIMEOUT,
         upload_retries: int = UPLOAD_RETRIES,
+        push_cooldown: int = PUSH_COOLDOWN,
+        on_decision=None,
     ) -> None:
         import boto3
         import paho.mqtt.client as mqtt
@@ -69,6 +86,8 @@ class SmartDoorCloud:
         self.bucket = bucket
         self.decision_timeout = decision_timeout
         self.upload_retries = upload_retries
+        self.push_cooldown = push_cooldown
+        self.on_decision = on_decision  # callable(event_id, decision, info)
         self.s3 = boto3.client("s3", region_name=region)
 
         certs_dir = Path(certs_dir)
@@ -77,9 +96,11 @@ class SmartDoorCloud:
         key = self._one(certs_dir, "*-private.pem.key")
 
         self._lock = threading.Lock()
-        self._pending_id = None      # event_id currently waiting for the owner
-        self._decision = None        # "allow" / "deny" once received
-        self._decided = threading.Event()
+        self._pending = {}       # event_id -> {"deadline", "ts", "photo_key", "extra"}
+        self._waiters = {}       # event_id -> [threading.Event, result]  (handle_stranger)
+        self._last_push = 0.0
+        self._decisions = queue.Queue()
+        self._stop = threading.Event()
         self._connected = threading.Event()
 
         self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=client_id)
@@ -92,10 +113,14 @@ class SmartDoorCloud:
         self.client.reconnect_delay_set(min_delay=1, max_delay=30)
         self.client.connect_async(endpoint, 8883)
         self.client.loop_start()
+
+        threading.Thread(target=self._watch_timeouts, daemon=True).start()
+        threading.Thread(target=self._run_decisions, daemon=True).start()
+
         if not self._connected.wait(timeout=15):
             print("[cloud] warning: not connected to IoT Core yet, will keep retrying", flush=True)
 
-    # ---------- MQTT callbacks ----------
+    # ---------- helpers ----------
 
     @staticmethod
     def _one(certs_dir: Path, pattern: str) -> str:
@@ -103,6 +128,35 @@ class SmartDoorCloud:
         if not matches:
             raise FileNotFoundError(f"No {pattern} in {certs_dir}")
         return matches[0]
+
+    @property
+    def pending_count(self) -> int:
+        with self._lock:
+            return len(self._pending)
+
+    def _publish(self, payload: dict) -> bool:
+        info = self.client.publish(EVENT_TOPIC, json.dumps(payload), qos=1)
+        try:
+            info.wait_for_publish(timeout=10)
+        except (RuntimeError, ValueError) as exc:
+            print(f"[cloud] publish failed: {exc}", flush=True)
+            return False
+        if not info.is_published():
+            print("[cloud] publish not acknowledged", flush=True)
+            return False
+        return True
+
+    def _finish(self, event_id: str, decision: str, info: dict) -> None:
+        """Hand a decision to handle_stranger() waiters and to on_decision()."""
+        with self._lock:
+            waiter = self._waiters.get(event_id)
+        if waiter is not None:
+            waiter[1] = decision
+            waiter[0].set()
+        if self.on_decision is not None:
+            self._decisions.put((event_id, decision, info))
+
+    # ---------- MQTT callbacks ----------
 
     def _on_connect(self, client, userdata, flags, reason_code, properties):
         print(f"[cloud] connected to IoT Core: {reason_code}", flush=True)
@@ -121,20 +175,43 @@ class SmartDoorCloud:
         except (ValueError, KeyError, TypeError):
             print(f"[cloud] ignored malformed {msg.topic}: {msg.payload!r}", flush=True)
             return
+        if action not in ("allow", "deny"):
+            print(f"[cloud] ignored unknown action {action!r}", flush=True)
+            return
 
         with self._lock:
-            if event_id != self._pending_id:
-                print(f"[cloud] ignored cmd for {event_id} (not waiting for it)", flush=True)
-                return
-            if self._decision is not None:
-                print(f"[cloud] ignored duplicate cmd for {event_id}", flush=True)
-                return
-            if action not in ("allow", "deny"):
-                print(f"[cloud] ignored unknown action {action!r}", flush=True)
-                return
-            self._decision = action
+            info = self._pending.pop(event_id, None)  # used once
+        if info is None:
+            print(f"[cloud] ignored cmd for {event_id} (not pending)", flush=True)
+            return
         print(f"[cloud] owner decision for {event_id}: {action}", flush=True)
-        self._decided.set()
+        self._finish(event_id, action, info)
+
+    # ---------- background threads ----------
+
+    def _watch_timeouts(self) -> None:
+        while not self._stop.wait(1):
+            now = time.time()
+            with self._lock:
+                expired = [(eid, info) for eid, info in self._pending.items() if now >= info["deadline"]]
+                for eid, _ in expired:
+                    del self._pending[eid]
+            for eid, info in expired:
+                print(f"[cloud] no answer for {eid} within {self.decision_timeout}s: timeout", flush=True)
+                if not self._publish({"event_id": eid, "type": "timeout", "ts": info["ts"]}):
+                    print(f"[cloud] timeout notice for {eid} not sent", flush=True)
+                self._finish(eid, "timeout", info)
+
+    def _run_decisions(self) -> None:
+        while not self._stop.is_set():
+            try:
+                event_id, decision, info = self._decisions.get(timeout=1)
+            except queue.Empty:
+                continue
+            try:
+                self.on_decision(event_id, decision, info)
+            except Exception as exc:  # keep the worker alive
+                print(f"[cloud] on_decision failed for {event_id}: {exc}", flush=True)
 
     # ---------- S3 ----------
 
@@ -186,42 +263,55 @@ class SmartDoorCloud:
 
     # ---------- visitor flow ----------
 
-    def handle_stranger(self, event_id: str, photo: Path, ts: int | None = None) -> str:
-        """Upload, notify the owner, and block until allow / deny / timeout."""
+    def request_owner(self, event_id: str, photo: Path, ts: int | None = None, **extra) -> str:
+        """Upload, notify the owners, remember as pending. Does not wait for the answer."""
         ts = int(ts or time.time())
+        with self._lock:
+            if time.time() - self._last_push < self.push_cooldown:
+                print(f"[cloud] {event_id}: within {self.push_cooldown}s of the last request, not sent", flush=True)
+                return "cooldown"
+
         key = self.upload_photo(event_id, Path(photo))
         if key is None:
             return "upload_failed"
 
-        # Mark as waiting BEFORE publishing so a fast reply cannot be missed.
+        # Pending BEFORE publishing so a fast reply cannot be missed. The same
+        # deadline goes to LINE, so the phone and the door agree on when it ends.
+        deadline = int(time.time() + self.decision_timeout)
         with self._lock:
-            self._pending_id = event_id
-            self._decision = None
-            self._decided.clear()
-        try:
-            payload = json.dumps(
-                {"event_id": event_id, "type": "stranger", "s3_key": key, "ts": ts}
-            )
-            info = self.client.publish(EVENT_TOPIC, payload, qos=1)
-            try:
-                info.wait_for_publish(timeout=10)
-            except (RuntimeError, ValueError) as exc:
-                print(f"[cloud] publish failed: {exc}", flush=True)
-                return "publish_failed"
-            if not info.is_published():
-                print("[cloud] publish not acknowledged", flush=True)
-                return "publish_failed"
-            print(f"[cloud] published {EVENT_TOPIC} for {event_id}, waiting for owner", flush=True)
-
-            if not self._decided.wait(timeout=self.decision_timeout):
-                print(f"[cloud] no answer within {self.decision_timeout}s: timeout", flush=True)
-                return "timeout"
+            self._pending[event_id] = {
+                "deadline": deadline,
+                "ts": ts,
+                "photo_key": key,
+                "extra": extra,
+            }
+        payload = {"event_id": event_id, "type": "stranger", "s3_key": key, "ts": ts, "deadline": deadline}
+        if not self._publish(payload):
             with self._lock:
-                return self._decision
+                self._pending.pop(event_id, None)
+            return "publish_failed"
+        with self._lock:
+            self._last_push = time.time()
+        print(f"[cloud] published {EVENT_TOPIC} for {event_id}, waiting for owners", flush=True)
+        return "sent"
+
+    def handle_stranger(self, event_id: str, photo: Path, ts: int | None = None) -> str:
+        """Blocking version: returns allow / deny / timeout or a request_owner() failure."""
+        done = threading.Event()
+        with self._lock:
+            self._waiters[event_id] = [done, None]
+        try:
+            status = self.request_owner(event_id, photo, ts)
+            if status != "sent":
+                return status
+            done.wait(timeout=self.decision_timeout + 10)
+            with self._lock:
+                return self._waiters[event_id][1] or "timeout"
         finally:
-            with self._lock:  # any later command for this event is ignored
-                self._pending_id = None
+            with self._lock:
+                self._waiters.pop(event_id, None)
 
     def close(self) -> None:
+        self._stop.set()
         self.client.loop_stop()
         self.client.disconnect()
