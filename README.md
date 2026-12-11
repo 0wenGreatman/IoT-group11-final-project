@@ -16,6 +16,7 @@ SW-420 偵測敲門後，Raspberry Pi 4 喚醒相機，偵測到人臉才拍照�
 ├─ pi/                     在 Raspberry Pi 上執行
 │  ├─ knock_capture.py     主程式：敲門 → 拍照 → 辨識 → 開門／詢問主人
 │  ├─ camera_preview.py    Demo 的瀏覽器即時相機預覽
+│  ├─ face_overlay.py      預覽畫面上的人臉框與主人相似度（--preview-overlay）
 │  ├─ owner_face.py        主人人臉註冊與比對（YuNet + SFace）
 │  ├─ smart_door_cloud.py  連 AWS：上傳照片、處理非同步審核、寫事件紀錄
 │  ├─ door_io.py           LCD 顯示與門閂（28BYJ-48＋ULN2003）控制
@@ -28,6 +29,8 @@ SW-420 偵測敲門後，Raspberry Pi 4 喚醒相機，偵測到人臉才拍照�
 │  ├─ mqtt_test.py         測試 IoT Core 收發
 │  ├─ line_visitor_push.py 直接測 LINE 推播
 │  └─ simulate_door.py     流程邏輯模擬（不連雲端）
+├─ tests/
+│  └─ test_face_overlay.py 預覽畫框測試（不需相機）：python -m unittest tests/test_face_overlay.py
 ├─ cloud/                  部署在 AWS 上的內容（主控台手動部署）
 │  ├─ lambda/smart-door-push/lambda_function.py     ⚠ 同名：IoT Rule 觸發，推播 LINE
 │  ├─ lambda/smart-door-webhook/lambda_function.py  ⚠ 同名：LINE webhook，發 lock/cmd
@@ -165,12 +168,15 @@ AWS_PROFILE=smart-door python knock_capture.py \
 
 啟用 `--preview` 時相機持續取像。瀏覽器的畫面在記憶體中更新，敲門事件才會觸發拍照與辨識。一般敲門喚醒模式可省略 `--preview`。
 
+再加上 `--preview-overlay`，預覽畫面會為每張臉畫框並標示主人相似度，例如 `Owner 0.82 >= 0.65`（綠框）、`Visitor 0.41 < 0.65`（橘框），尚未比對的臉為灰框，左下角顯示每秒偵測次數。人臉偵測約每秒 5 次、主人比對約每秒 2 次，在背景執行緒運作；敲門處理期間暫停，不影響開門流程。上傳到 S3 與 LINE 的照片維持原圖。若畫面明顯卡頓，可調低 `pi/face_overlay.py` 開頭的 `DETECT_HZ`、`COMPARE_HZ`。
+
 ## MQTT 介面
 
 | Topic | 方向 | 內容 |
 |---|---|---|
 | `lock/event` | Pi → 雲端 | 訪客審核請求含 `event_id`、`type: stranger`、`s3_key`、`ts`、`deadline` |
 | `lock/event` | Pi → 雲端 | 逾時通知含 `event_id`、`type: timeout`、`ts` |
+| `lock/event` | Pi → 雲端 | 門已為主人或其他訪客打開，取消其餘等待中的請求：`event_id`、`type: superseded`、`ts` |
 | `lock/cmd` | 雲端 → Pi | `{"event_id", "action": "allow" \| "deny"}` |
 
 雲端模式上傳的照片存為 `events/<event_id>.jpg`，結果存為 `events/<event_id>.json`。`result` 可能為 `owner`、`allowed`、`denied`、`timeout`、`upload_failed`、`publish_failed` 或 `cooldown`。冷卻期間的訪客事件只寫入結果，`photo` 為 `null`。

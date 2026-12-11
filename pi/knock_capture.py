@@ -82,6 +82,21 @@ def capture_face(camera, detector, output: Path, *, camera_running: bool = False
 # Face-model results that mean "nobody usable in the photo": never sent to LINE.
 NOT_A_FACE = {"no_face", "unreadable_photo"}
 
+def supersede_waiting(cloud) -> None:
+    """The door is opening: drop the other waiting visitors and log them in the background."""
+    if cloud is None:
+        return
+    cancelled = cloud.cancel_pending()
+    if not cancelled:
+        return
+
+    def log_all() -> None:
+        for eid, info in cancelled:
+            cloud.log_event(eid, "superseded", info["ts"], photo_key=info["photo_key"], **info.get("extra", {}))
+
+    threading.Thread(target=log_all, daemon=True).start()
+
+
 VISITOR_RESULTS = {  # owner decision or request failure -> log result
     "allow": "allowed",
     "deny": "denied",
@@ -124,6 +139,7 @@ def make_decision_handler(cloud, door: DoorIO):
         print(f"event_id={event_id} decision={decision}", flush=True)
         latch_details = {}
         if decision == "allow":
+            supersede_waiting(cloud)
             door.show_status("owner")
             latch_details = run_latch(event_id, door)
         else:
@@ -147,6 +163,7 @@ def act_on_identity(event_id: str, photo: Path, identity: FaceMatch, cloud, door
         details = {"score": identity.score, "threshold": identity.threshold}
 
     if identity.status == "owner":
+        supersede_waiting(cloud)
         door.show_status("owner")
         latch_details = {}
         latch_done = Event()
@@ -226,7 +243,7 @@ def capture_knock(
 
 def watch_knocks(
     sensor, photo_dir: Path, camera, detector, identify_photo: Callable[[Path], FaceMatch] | None = None,
-    cloud=None, door: DoorIO | None = None, *, camera_running: bool = False,
+    cloud=None, door: DoorIO | None = None, *, camera_running: bool = False, overlay=None,
 ) -> None:
     import cv2
 
@@ -244,6 +261,8 @@ def watch_knocks(
         triggered.wait()
         if door is not None:
             door.show_status("searching")
+        if overlay is not None:
+            overlay.pause()  # leave the CPU to the knock's own face search
         try:
             capture_knock(
                 photo_dir, camera, detector, identify_photo, cloud, door, camera_running=camera_running
@@ -253,6 +272,9 @@ def watch_knocks(
             if door is not None:
                 door.show_status("error")
                 time.sleep(STATUS_SECONDS)
+        finally:
+            if overlay is not None:
+                overlay.resume()
         # Keep the event set until the camera and door vibration have settled.
         time.sleep(SETTLE_SECONDS)
         triggered.clear()
@@ -285,6 +307,8 @@ def main() -> None:
     parser.add_argument("--preview-host", default="127.0.0.1",
                         help="Preview listen address (default: 127.0.0.1)")
     parser.add_argument("--preview-port", type=int, default=8000, help="Preview port (default: 8000)")
+    parser.add_argument("--preview-overlay", action="store_true",
+                        help="Draw face boxes and owner similarity on the preview")
     args = parser.parse_args()
     if args.probe and args.identify:
         parser.error("--identify requires --active")
@@ -292,6 +316,8 @@ def main() -> None:
         parser.error("--preview requires --active")
     if args.preview and not 1 <= args.preview_port <= 65535:
         parser.error("--preview-port must be between 1 and 65535")
+    if args.preview_overlay and not (args.preview and args.identify):
+        parser.error("--preview-overlay requires --preview and --identify")
     if args.cloud and not args.identify:
         parser.error("--cloud requires --identify")
     if args.stepper and not args.identify:
@@ -361,15 +387,28 @@ def main() -> None:
                 main={"size": (1280, 960), "format": "RGB888"},
                 queue=False,
             ))
+            overlay = None
+            if args.preview_overlay:
+                if __package__:
+                    from .face_overlay import FaceOverlay
+                else:
+                    from face_overlay import FaceOverlay
+                try:  # its own models: OpenCV DNN objects are not shared between threads
+                    overlay = FaceOverlay(FaceModels(MODELS_DIR), references, DEFAULT_THRESHOLD)
+                except (OSError, RuntimeError, cv2.error) as exc:
+                    parser.exit(1, f"Cannot start preview overlay: {exc}\n")
+                devices.callback(overlay.close)
             if args.preview:
                 try:
-                    host, port = devices.enter_context(serve_preview(camera, args.preview_host, args.preview_port))
+                    host, port = devices.enter_context(
+                        serve_preview(camera, args.preview_host, args.preview_port, overlay=overlay)
+                    )
                 except OSError as exc:
                     parser.exit(1, f"Cannot start camera preview: {exc}\n")
                 print(f"[PREVIEW] Listening on {host}:{port}", flush=True)
             watch_knocks(
                 sensor, args.photo_dir, camera, detector, identify_photo, cloud, door,
-                camera_running=args.preview,
+                camera_running=args.preview, overlay=overlay,
             )
     except KeyboardInterrupt:
         pass

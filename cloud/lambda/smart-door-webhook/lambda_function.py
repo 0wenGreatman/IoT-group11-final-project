@@ -68,6 +68,7 @@ REPLY_TEXT = {
     "deny": "拒絕開門 ",
     "expired": "此請求已過期（超過 5 分鐘）。",
     "send_failed": "指令沒有送到門鎖，請再按一次。",
+    "superseded": "這次敲門已結束：門已經為其他人打開過了。",
 }
 ACTION_WORD = {"allow": "允許開門", "deny": "拒絕開門"}
 
@@ -179,6 +180,9 @@ def publish_cmd(event_id: str, action: str) -> None:
 
 
 def reply_already_decided(reply_token: str, earlier: dict) -> None:
+    if earlier.get("action") == "superseded":  # the Pi opened the door for someone else
+        reply(reply_token, REPLY_TEXT["superseded"])
+        return
     word = ACTION_WORD.get(earlier.get("action"), "處理")
     who = display_name(earlier["user_id"]) if earlier.get("user_id") else "其他成員"
     print(f"already decided by {earlier.get('user_id')}: {earlier.get('action')}")

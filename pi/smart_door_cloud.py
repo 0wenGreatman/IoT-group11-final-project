@@ -22,6 +22,10 @@ on a worker thread, one at a time:
     {"event_id", "type": "timeout", "ts"} to `lock/event` so the owners get a LINE notice
 Commands for unknown, finished or expired event_ids are ignored.
 
+cancel_pending(): once the door has opened (owner face or an "allow"), the other
+waiting visitors are dropped: no timeout notice, and the Pi publishes
+{"event_id", "type": "superseded", "ts"} so the cloud closes those LINE buttons.
+
 PUSH_COOLDOWN: after a LINE request is sent, another visitor knock within this
 many seconds does not send a second request (saves the LINE message quota).
 
@@ -297,6 +301,27 @@ class SmartDoorCloud:
             self._last_push = time.time()
         print(f"[cloud] published {EVENT_TOPIC} for {event_id}, waiting for owners", flush=True)
         return "sent"
+
+    def cancel_pending(self) -> list:
+        """Drop every waiting visitor (the door just opened). Returns [(event_id, info), ...]."""
+        with self._lock:
+            cancelled = list(self._pending.items())
+            self._pending.clear()
+            waiters = [self._waiters.get(eid) for eid, _ in cancelled]
+        for waiter in waiters:
+            if waiter is not None:
+                waiter[1] = "superseded"
+                waiter[0].set()
+        if cancelled:
+            print(f"[cloud] door opened, cancelled {len(cancelled)} waiting request(s)", flush=True)
+
+            def tell_cloud() -> None:
+                for eid, info in cancelled:
+                    if not self._publish({"event_id": eid, "type": "superseded", "ts": info["ts"]}):
+                        print(f"[cloud] superseded notice for {eid} not sent", flush=True)
+
+            threading.Thread(target=tell_cloud, daemon=True).start()
+        return cancelled
 
     def handle_stranger(self, event_id: str, photo: Path, ts: int | None = None) -> str:
         """Blocking version: returns allow / deny / timeout or a request_owner() failure."""

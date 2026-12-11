@@ -65,7 +65,8 @@ class LatestFrame:
 
 
 @contextmanager
-def serve_preview(camera, host: str, port: int):
+def serve_preview(camera, host: str, port: int, overlay=None):
+    """overlay: optional FaceOverlay; it gets each frame and draws its latest result on it."""
     import cv2
 
     latest = LatestFrame()
@@ -109,6 +110,9 @@ def serve_preview(camera, host: str, port: int):
         next_frame_at = now + FRAME_INTERVAL
         try:
             frame = cv2.resize(request.make_array("main"), (640, 480), interpolation=cv2.INTER_AREA)
+            if overlay is not None:  # detection runs on its own thread; this only draws
+                overlay.submit(frame)
+                overlay.draw(frame)
             encoded, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
             if encoded:
                 latest.publish(jpeg.tobytes())

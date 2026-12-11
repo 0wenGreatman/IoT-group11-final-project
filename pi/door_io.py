@@ -69,7 +69,13 @@ class DoorIO:
             except OSError as exc:
                 print(f"[LCD] write failed: {exc}", flush=True)
 
+    # Statuses that may replace ACCESS GRANTED while the latch is open.
+    LATCH_STATUSES = {"owner", "latch_error"}
+
     def show_status(self, status: str) -> None:
+        if self._latch.locked() and status not in self.LATCH_STATUSES:
+            print(f"[LCD] kept ACCESS GRANTED while the latch is open (skipped {status})", flush=True)
+            return
         self.show(*LCD_MESSAGES[status])
 
     # ---------- latch ----------

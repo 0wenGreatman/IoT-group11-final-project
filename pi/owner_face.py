@@ -28,6 +28,17 @@ class FaceMatch:
         return f"result={self.status} score={self.score:.3f} threshold={self.threshold:.3f}"
 
 
+@dataclass(frozen=True)
+class FaceBox:
+    """One face in a frame, for the live preview overlay."""
+    x: int
+    y: int
+    w: int
+    h: int
+    det_score: float                 # YuNet: how sure this is a face
+    similarity: float | None = None  # SFace: how close to the owner (None = not compared)
+
+
 class FaceModels:
     def __init__(self, models_dir: Path) -> None:
         import cv2
@@ -63,6 +74,33 @@ class FaceModels:
 
         aligned = self.recognizer.alignCrop(image, faces[0])
         return self.recognizer.feature(aligned).copy()
+
+    def detect_rows(self, image, detect_width: int = 320):
+        """YuNet rows for every face, in the coordinates of `image` (detected on a smaller copy)."""
+        height, width = image.shape[:2]
+        scale = min(1.0, detect_width / width)
+        small = image
+        if scale < 1.0:
+            small = self.cv2.resize(
+                image, (max(1, round(width * scale)), max(1, round(height * scale))),
+                interpolation=self.cv2.INTER_AREA,
+            )
+        self.detector.setInputSize((small.shape[1], small.shape[0]))
+        _, faces = self.detector.detect(small)
+        if faces is None or len(faces) == 0:
+            return []
+        rows = faces.copy()
+        rows[:, :14] /= scale  # box and landmarks back to full size; column 14 is the score
+        return list(rows)
+
+    def similarity(self, image, row, references) -> float:
+        """Best SFace cosine score between one detected face and the owner profile."""
+        aligned = self.recognizer.alignCrop(image, row)
+        query = self.recognizer.feature(aligned)
+        return float(max(
+            self.recognizer.match(query, reference.reshape(1, -1), self.cv2.FaceRecognizerSF_FR_COSINE)
+            for reference in references
+        ))
 
     def identify(self, path: Path, references, threshold: float) -> FaceMatch:
         try:

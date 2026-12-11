@@ -11,6 +11,11 @@ Triggered by the IoT Rule on topic `lock/event` (the MQTT payload published by t
   {"event_id": "<id>", "type": "timeout", "ts": 1764567890}
     -> every owner gets a text: nobody answered within TIMEOUT_SEC, the door stays locked
 
+  {"event_id": "<id>", "type": "superseded", "ts": 1764567890}
+    -> the door already opened for someone else: record decisions/<id>.json as
+       "superseded" (only if nobody answered yet), so its LINE buttons stop
+       working. No LINE message.
+
 Other types are ignored.
 
 `deadline` is the Pi's own cut-off. The buttons expire DEADLINE_MARGIN seconds
@@ -34,6 +39,7 @@ import urllib.request
 
 import boto3
 from botocore.config import Config
+from botocore.exceptions import ClientError
 
 REGION = os.environ.get("AWS_REGION", "ap-southeast-2")
 BUCKET = os.environ["S3_BUCKET"]
@@ -112,6 +118,21 @@ def timeout_messages(ts: int, deadline: int | None) -> list:
     }]
 
 
+def close_buttons(event_id: str) -> bool:
+    """Mark the request as superseded unless someone already answered it."""
+    record = {"event_id": event_id, "action": "superseded", "user_id": "", "ts": int(time.time())}
+    try:
+        s3.put_object(
+            Bucket=BUCKET, Key=f"decisions/{event_id}.json", IfNoneMatch="*",
+            Body=json.dumps(record).encode("utf-8"), ContentType="application/json",
+        )
+        return True
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") in ("PreconditionFailed", "ConditionalRequestConflict"):
+            return False  # someone answered first; keep their decision
+        raise
+
+
 def line_send(messages: list) -> tuple:
     """push to one owner, multicast to several (each recipient counts toward the quota)."""
     if len(OWNERS) == 1:
@@ -154,6 +175,10 @@ def lambda_handler(event, context):
         messages = visitor_messages(url, event_id, ts, deadline or int(time.time()) + TIMEOUT_SEC)
     elif kind == "timeout":
         messages = timeout_messages(ts, deadline)
+    elif kind == "superseded":
+        closed = close_buttons(event_id)
+        print(f"superseded {event_id}: buttons {'closed' if closed else 'already answered'}")
+        return {"ok": True, "event_id": event_id, "closed": closed}
     else:
         print(f"type {kind!r} not handled, skip")
         return {"ok": True, "skipped": True}
