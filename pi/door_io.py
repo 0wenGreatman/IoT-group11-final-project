@@ -24,9 +24,13 @@ LCD_MESSAGES = {
 
 
 class LatchMotionError(RuntimeError):
-    def __init__(self, message: str, opened: bool = False) -> None:
+    def __init__(
+        self, message: str, *, stage: str, opened: bool = False, relocked: bool = False
+    ) -> None:
         super().__init__(message)
+        self.stage = stage
         self.opened = opened
+        self.relocked = relocked
 
 
 class DoorIO:
@@ -69,7 +73,7 @@ class DoorIO:
     # ---------- latch ----------
 
     def unlock_then_relock(self) -> bool:
-        """Run the motor from the closed position. Return False in simulation."""
+        """Return True when both step commands finish, or False in simulation."""
         if self._motor is None:
             print("[LATCH] simulated open", flush=True)
             try:
@@ -79,27 +83,48 @@ class DoorIO:
             return False
 
         if self._motor_faulted:
-            raise LatchMotionError("Check the bolt position before restarting")
+            raise LatchMotionError("Check the bolt position before restarting", stage="interlock")
 
         motor = self._motor
         travel = motor.STEPS_PER_REV // 2
         self._motor_faulted = True
         opened = False
+        relocked = False
+        stage = "open"
+        motion_error = None
+        release_error = None
         try:
+            motor.step(-travel)
+            opened = True
+            stage = "hold"
             try:
-                motor.step(-travel)
-                opened = True
-                try:
-                    print("[LATCH] open travel complete", flush=True)
-                    time.sleep(self.relock_seconds)
-                finally:
-                    motor.step(travel)
+                print("[LATCH] open travel complete", flush=True)
+                time.sleep(self.relock_seconds)
             finally:
-                motor.release()
+                motor.step(travel)
+                relocked = True
+                print("[LATCH] close travel complete", flush=True)
         except Exception as exc:
-            raise LatchMotionError(f"Stepper cycle failed: {exc}", opened=opened) from exc
+            if opened and not relocked:
+                stage = "relock"
+            motion_error = exc
+        finally:
+            try:
+                motor.release()
+            except Exception as exc:
+                release_error = exc
+
+        if motion_error is not None:
+            message = f"Stepper {stage} failed: {motion_error}"
+            if release_error is not None:
+                message += f"; coil release also failed: {release_error}"
+            raise LatchMotionError(message, stage=stage, opened=opened, relocked=relocked) from motion_error
+        if release_error is not None:
+            raise LatchMotionError(
+                f"Stepper coil release failed: {release_error}", stage="release", opened=opened, relocked=relocked
+            ) from release_error
+
         self._motor_faulted = False
-        print("[LATCH] close travel complete", flush=True)
         return True
 
     def close(self) -> None:

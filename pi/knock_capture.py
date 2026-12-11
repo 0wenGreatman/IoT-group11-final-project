@@ -19,9 +19,11 @@ from threading import Event
 from uuid import uuid4
 
 if __package__:
+    from .camera_preview import serve_preview
     from .door_io import DoorIO, LatchMotionError
     from .owner_face import DEFAULT_THRESHOLD, MODELS_DIR, OWNER_PROFILE, FaceMatch, FaceModels, load_profile
 else:
+    from camera_preview import serve_preview
     from door_io import DoorIO, LatchMotionError
     from owner_face import DEFAULT_THRESHOLD, MODELS_DIR, OWNER_PROFILE, FaceMatch, FaceModels, load_profile
 
@@ -39,13 +41,15 @@ def probe_levels(sensor) -> None:
     Event().wait()
 
 
-def capture_face(camera, detector, output: Path) -> bool:
+def capture_face(camera, detector, output: Path, *, camera_running: bool = False) -> bool:
     import cv2
 
-    camera.start(show_preview=False)
+    if not camera_running:
+        camera.start(show_preview=False)
     try:
         deadline = time.monotonic() + FACE_SEARCH_SECONDS
-        time.sleep(CAMERA_WARMUP_SECONDS)
+        if not camera_running:
+            time.sleep(CAMERA_WARMUP_SECONDS)
         while time.monotonic() < deadline:
             try:
                 request = camera.capture_request(wait=2.0)
@@ -67,7 +71,8 @@ def capture_face(camera, detector, output: Path) -> bool:
                 request.release()
         return False
     finally:
-        camera.stop()
+        if not camera_running:
+            camera.stop()
 
 
 VISITOR_RESULTS = {  # smart_door_cloud.handle_stranger() -> log result
@@ -81,12 +86,21 @@ VISITOR_RESULTS = {  # smart_door_cloud.handle_stranger() -> log result
 
 def run_latch(event_id: str, door: DoorIO) -> dict:
     try:
-        return {"latch_opened": door.unlock_then_relock()}
+        completed = door.unlock_then_relock()
     except LatchMotionError as exc:
-        print(f"event_id={event_id} latch_error={exc}", file=sys.stderr, flush=True)
+        print(f"event_id={event_id} latch_error_stage={exc.stage} latch_error={exc}", file=sys.stderr, flush=True)
         door.show_status("latch_error")
         time.sleep(STATUS_SECONDS)
-        return {"latch_opened": exc.opened, "latch_error": str(exc)}
+        return {
+            "latch_opened": exc.opened,
+            "latch_relocked": exc.relocked,
+            "latch_error_stage": exc.stage,
+            "latch_error": str(exc),
+        }
+
+    if completed:
+        print(f"event_id={event_id} latch_opened=true latch_relocked=true", flush=True)
+    return {"latch_opened": completed, "latch_relocked": completed}
 
 
 def act_on_identity(event_id: str, photo: Path, identity: FaceMatch, cloud, door: DoorIO) -> None:
@@ -98,7 +112,7 @@ def act_on_identity(event_id: str, photo: Path, identity: FaceMatch, cloud, door
 
     if identity.status == "owner":
         door.show_status("owner")
-        latch_details = {"latch_opened": False}
+        latch_details = {}
         latch_done = Event()
         uploader = None
         if cloud is not None:  # upload while the latch is open, not before
@@ -127,7 +141,7 @@ def act_on_identity(event_id: str, photo: Path, identity: FaceMatch, cloud, door
         door.show_status("visitor")
         decision = cloud.handle_stranger(event_id, photo, ts)
         print(f"event_id={event_id} decision={decision}", flush=True)
-        latch_details = {"latch_opened": False}
+        latch_details = {}
         if decision == "allow":
             door.show_status("owner")
             latch_details = run_latch(event_id, door)
@@ -144,14 +158,14 @@ def act_on_identity(event_id: str, photo: Path, identity: FaceMatch, cloud, door
 
 def capture_knock(
     photo_dir: Path, camera, detector, identify_photo: Callable[[Path], FaceMatch] | None = None,
-    cloud=None, door: DoorIO | None = None,
+    cloud=None, door: DoorIO | None = None, *, camera_running: bool = False,
 ) -> None:
     event_id = uuid4().hex
     output = photo_dir / f"{event_id}.jpg"
     pending = photo_dir / f".{event_id}.jpg"
     print(f"event_id={event_id} camera=searching_for_face", flush=True)
     try:
-        if not capture_face(camera, detector, pending):
+        if not capture_face(camera, detector, pending, camera_running=camera_running):
             print(f"event_id={event_id} result=no_face", flush=True)
             if door is not None:
                 door.show_status("no_face")
@@ -170,7 +184,7 @@ def capture_knock(
 
 def watch_knocks(
     sensor, photo_dir: Path, camera, detector, identify_photo: Callable[[Path], FaceMatch] | None = None,
-    cloud=None, door: DoorIO | None = None,
+    cloud=None, door: DoorIO | None = None, *, camera_running: bool = False,
 ) -> None:
     import cv2
 
@@ -188,7 +202,9 @@ def watch_knocks(
         if door is not None:
             door.show_status("searching")
         try:
-            capture_knock(photo_dir, camera, detector, identify_photo, cloud, door)
+            capture_knock(
+                photo_dir, camera, detector, identify_photo, cloud, door, camera_running=camera_running
+            )
         except (OSError, RuntimeError, cv2.error) as exc:
             print(f"Knock processing failed: {exc}", file=sys.stderr, flush=True)
             if door is not None:
@@ -222,9 +238,17 @@ def main() -> None:
                         help="LCD I2C address, for example 0x27 (omit to print only)")
     parser.add_argument("--certs-dir", type=Path, default=Path(__file__).resolve().parents[1] / "certs",
                         help="Folder with the AWS IoT certificate files")
+    parser.add_argument("--preview", action="store_true", help="Show a live camera feed in a browser")
+    parser.add_argument("--preview-host", default="127.0.0.1",
+                        help="Preview listen address (default: 127.0.0.1)")
+    parser.add_argument("--preview-port", type=int, default=8000, help="Preview port (default: 8000)")
     args = parser.parse_args()
     if args.probe and args.identify:
         parser.error("--identify requires --active")
+    if args.preview and args.probe:
+        parser.error("--preview requires --active")
+    if args.preview and not 1 <= args.preview_port <= 65535:
+        parser.error("--preview-port must be between 1 and 65535")
     if args.cloud and not args.identify:
         parser.error("--cloud requires --identify")
     if args.stepper and not args.identify:
@@ -293,7 +317,16 @@ def main() -> None:
                 main={"size": (1280, 960), "format": "RGB888"},
                 queue=False,
             ))
-            watch_knocks(sensor, args.photo_dir, camera, detector, identify_photo, cloud, door)
+            if args.preview:
+                try:
+                    host, port = devices.enter_context(serve_preview(camera, args.preview_host, args.preview_port))
+                except OSError as exc:
+                    parser.exit(1, f"Cannot start camera preview: {exc}\n")
+                print(f"[PREVIEW] Listening on {host}:{port}", flush=True)
+            watch_knocks(
+                sensor, args.photo_dir, camera, detector, identify_photo, cloud, door,
+                camera_running=args.preview,
+            )
     except KeyboardInterrupt:
         pass
 

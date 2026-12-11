@@ -1,6 +1,8 @@
 # IoT Group 11 — 敲門人臉辨識門禁系統
 
-SW-420 偵測敲門後，Raspberry Pi 拍照並在本機辨識。辨識為主人時直接進入開門流程。訪客的照片經 AWS 推播到主人的 LINE，主人按「允許」才進入開門流程，按「拒絕」或 300 秒沒回應則顯示拒絕訊息。啟用雲端模式後，拍到人臉的事件會將照片與結果上傳到 S3。
+SW-420 偵測敲門後，Raspberry Pi 4 喚醒相機，偵測到人臉才拍照，並以 Pi 的 CPU 執行 YuNet／SFace 辨識，實機採用 `0.650` 門檻。辨識為主人時直接進入開門流程。訪客的照片經 AWS 推播到主人的 LINE，主人按「允許」才進入開門流程，按「拒絕」或 300 秒沒回應則顯示拒絕訊息，插銷保持扣住。啟用雲端模式後，拍到人臉的事件會將照片與結果上傳到 S3。
+
+展示門的實際致動器是 28BYJ-48 步進馬達與 ULN2003 驅動板。提案曾列 SG90 與 NCS2，實作差異與驗收狀態見[交付說明](docs/交付說明.md)。
 
 ## 資料夾結構
 
@@ -13,6 +15,7 @@ SW-420 偵測敲門後，Raspberry Pi 拍照並在本機辨識。辨識為主人
 ├─ certs/                  ❌ 不上傳：AWS IoT 裝置憑證與私密金鑰
 ├─ pi/                     在 Raspberry Pi 上執行
 │  ├─ knock_capture.py     主程式：敲門 → 拍照 → 辨識 → 開門／詢問主人
+│  ├─ camera_preview.py    Demo 的瀏覽器即時相機預覽
 │  ├─ owner_face.py        主人人臉註冊與比對（YuNet + SFace）
 │  ├─ smart_door_cloud.py  連 AWS：上傳照片、發 lock/event、等 lock/cmd、寫紀錄
 │  ├─ door_io.py           LCD 顯示與門閂（28BYJ-48＋ULN2003）控制
@@ -30,19 +33,19 @@ SW-420 偵測敲門後，Raspberry Pi 拍照並在本機辨識。辨識為主人
 │  ├─ lambda/smart-door-webhook/lambda_function.py  ⚠ 同名：LINE webhook，發 lock/cmd
 │  ├─ policies/            IAM 與 IoT 政策 JSON
 │  └─ test-events/         Lambda 主控台用的測試事件
-└─ docs/
+└─ docs/                  提案原檔與正式交付說明
 ```
 
 兩支 Lambda 在 AWS 上的檔名都必須是 `lambda_function.py`，以資料夾名稱（與 Lambda 函式名稱相同）區分。
 
-## 筆電與 Pi 共用的設定方式
+## 筆電與 Pi 的檔案位置
 
-**所有程式都從 repo 根目錄找 `certs/` 和 `.env`**，筆電和 Pi 的放法完全相同，只有 AWS profile 裡的金鑰不同。
+筆電保留 GitHub 的 repo 結構。Pi 實機將 GitHub 的 `pi/` 內容放在 `final-project/` 直下，`knock_capture.py`、`door_io.py`、`stepper_test.py`、`models/` 和 `certs/` 都在同一層。Pi 的啟動指令會明確指定 `AWS_PROFILE` 及憑證路徑。
 
 | 項目 | 位置 | 筆電 | Pi |
 |---|---|---|---|
-| IoT 憑證 | `<repo>/certs/` | 相同三個檔案 | 相同三個檔案 |
-| `.env` | `<repo>/.env` | 相同內容 | 相同內容 |
+| IoT 憑證 | `certs/` | `<repo>/certs/` | `final-project/certs/` |
+| `.env` | 本機設定 | `<repo>/.env` | Demo 指令以 `AWS_PROFILE=smart-door` 選擇 AWS profile |
 | AWS profile `smart-door` | `~/.aws/credentials` | smart-door-manager 的金鑰 | smart-door-rpi 的金鑰 |
 | MQTT client ID | 程式內建 | `smart-door-laptop`（tools） | `smart-door-rpi` |
 
@@ -56,13 +59,14 @@ certs/<id>-private.pem.key
 
 ## 安裝
 
-### 1. 共用步驟（筆電、Pi 都做）
+### 1. 取得專案與設定 AWS profile
 
 ```bash
 git clone <repo-url> && cd IoT-group11-final-project
-cp .env.example .env            # Windows: copy .env.example .env，再填入 LINE 設定
-# 把三個憑證檔放進 certs/
+cp .env.example .env            # 筆電使用。Windows 可執行 copy .env.example .env
 ```
+
+依上表放置三個憑證檔。Pi 若是從完整 clone 安裝，完成套件安裝後將 `pi/` 下的程式放至實機的 `final-project/`。
 
 設定 AWS profile `smart-door`（有 AWS CLI 時）：
 
@@ -95,9 +99,11 @@ python -c "import cv2; print(cv2.__version__)"   # owner_face.py 需要 4.8 以�
 # 低於 4.8 時：pip install "opencv-python-headless>=4.8"
 ```
 
-請將 YuNet、SFace 模型放進 `pi/models/`（`yunet.onnx`、`sface.onnx`）。LCD 驅動已隨專案放在 `pi/lcd_driver.py`。
+在 Pi 上將 YuNet、SFace 模型放進 `final-project/models/`（`yunet.onnx`、`sface.onnx`）。套件安裝指令在有 `requirements.txt` 的資料夾執行。LCD 驅動 `lcd_driver.py` 和主程式放在同一層。
 
-## 執行（一律在 repo 根目錄）
+## 執行
+
+### 筆電，在 repo 根目錄
 
 ```bash
 # 筆電：模擬一次訪客敲門（手機會收到照片與按鈕）
@@ -106,28 +112,58 @@ python tools/test_pi_cloud.py photo.jpg --loop      # Enter = 一次敲門，q �
 
 # 筆電：測試 IoT Core 收發
 python tools/mqtt_test.py
-
-# Pi：測試相機、LCD 與敲門感測器
-python pi/capture_photo.py test.jpg
-python pi/lcd_check.py --address 0x27
-python pi/knock_capture.py --probe
-
-# Pi：主人人臉註冊
-python pi/owner_face.py enroll owner1.jpg owner2.jpg owner3.jpg
-
-# Pi：本機辨識與 LCD 提示
-python pi/knock_capture.py --active high --identify --lcd-address 0x27
-
-# Pi：本機辨識、LCD 與實體門閂
-python pi/knock_capture.py --active high --identify --lcd-address 0x27 --stepper
-
-# Pi：正式運作
-python pi/knock_capture.py --active high --identify --cloud --lcd-address 0x27 --stepper
 ```
 
-`--active` 與 `--lcd-address` 依實測調整。
+### Raspberry Pi，在 `final-project/`
+
+```bash
+source "$HOME/smart-door-venv/bin/activate"
+
+# 測試相機、LCD 與敲門感測器
+python capture_photo.py /tmp/group11-camera-test.jpg
+python lcd_check.py --address 0x27
+python knock_capture.py --probe
+```
+
+結束探測後再啟動主程式。若需重新建檔，從 repo 外提供照片路徑。建檔結果預設存於 `~/.local/share/group11/owner_faces.npy`。
+
+```bash
+python owner_face.py enroll "$HOME/owner-photos/owner1.jpg" "$HOME/owner-photos/owner2.jpg" "$HOME/owner-photos/owner3.jpg"
+```
+
+下例沿用 Notion Demo 的 `low`，請依感測器實測選 `low` 或 `high`。Demo 的 LCD 位址已確認為 `0x27`。
+
+```bash
+knock_active=low
+
+# 本機辨識與 LCD 提示
+python knock_capture.py --active "$knock_active" --identify --lcd-address 0x27
+
+# 正式 Demo，啟用 AWS、LINE 與實體門閂
+AWS_PROFILE=smart-door python knock_capture.py \
+  --active "$knock_active" --identify --lcd-address 0x27 \
+  --stepper --cloud --certs-dir ./certs
+```
 
 使用 `--stepper` 前，先讓模型門關好並確認插銷已扣住。門閂沿用 `stepper_test.py` 的行程，反轉退出插銷、停 8 秒，再正轉扣回。馬達依步數控制，開關位置請目視確認。遇到 `LATCH ERROR` 時確認插銷位置，再從扣住的位置重啟。省略 `--stepper` 時，程式會在終端機顯示模擬動作。
+
+### Demo 的瀏覽器預覽
+
+把 `pi/knock_capture.py` 和 `pi/camera_preview.py` 一起同步到 Pi 的 `final-project/`。先停止正在使用相機的程式，再在該資料夾啟動 Demo。
+
+```bash
+source "$HOME/smart-door-venv/bin/activate"
+knock_active=low  # 沿用已實測的 low 或 high。
+AWS_PROFILE=smart-door python knock_capture.py \
+  --active "$knock_active" --identify --lcd-address 0x27 \
+  --stepper --cloud --certs-dir ./certs --preview
+```
+
+預設透過 SSH 轉送觀看。在 VS Code Remote SSH 的 **Ports** 面板選 **Forward a Port**，輸入 `8000`，再用筆電瀏覽器開啟面板顯示的本機網址。通常是 [http://127.0.0.1:8000/](http://127.0.0.1:8000/)。
+
+要讓同一可信區域網路的展示電腦直接觀看，可在啟動指令加上 `--preview-host 0.0.0.0`，並在瀏覽器開啟 `http://<Pi 的區網 IP>:8000/`。
+
+啟用 `--preview` 時相機持續取像。瀏覽器的畫面在記憶體中更新，敲門事件才會觸發拍照與辨識。一般敲門喚醒模式可省略 `--preview`。
 
 ## MQTT 介面
 
@@ -138,6 +174,8 @@ python pi/knock_capture.py --active high --identify --cloud --lcd-address 0x27 -
 
 雲端模式的照片存為 `events/<event_id>.jpg`，結果存為 `events/<event_id>.json`。`result` 可能為 `owner`、`allowed`、`denied`、`timeout`、`upload_failed` 或 `publish_failed`。
 
-## 不可上傳到 git
+`latch_opened` 與 `latch_relocked` 分別表示退出與扣回的步進指令是否完成。馬達錯誤另記 `latch_error_stage` 與 `latch_error`，開門結果與機械位置仍以現場目視驗收為準。拒絕、逾時和無馬達模擬的兩個行程欄位皆為 `false`。舊事件可能只有 `latch_opened`。
 
-`.env`、`certs/`、IAM 存取金鑰 `.csv`。commit 前先執行 `git status` 確認它們沒有出現。
+## 交付前檢查
+
+從 repo 根目錄執行 `python -m unittest -v tools.test_latch_event`，可以用模擬馬達與 S3 驗證事件 JSON。提交前以 `git status --short` 和 `git diff --cached --name-only` 檢查提交範圍，排除 `.env`、AWS 憑證與私鑰、IAM 存取金鑰、訪客照片、建檔原始照片和人臉資料。

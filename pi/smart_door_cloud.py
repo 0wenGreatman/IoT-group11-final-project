@@ -160,6 +160,8 @@ class SmartDoorCloud:
         ts: int | None = None,
         photo_key: str | None = None,
         latch_opened: bool = False,
+        *,
+        latch_relocked: bool = False,
         **extra,
     ) -> None:
         """Write events/<event_id>.json. Failures are printed, never raised."""
@@ -171,6 +173,7 @@ class SmartDoorCloud:
             "result": result,
             "photo": photo_key,
             "latch_opened": latch_opened,
+            "latch_relocked": latch_relocked,
             **extra,
         }
         try:
