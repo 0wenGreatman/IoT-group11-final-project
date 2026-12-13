@@ -80,15 +80,29 @@ class DoorIO:
 
     # ---------- latch ----------
 
-    def unlock_then_relock(self) -> bool:
-        """One latch cycle at a time (the knock loop and the decision worker share it)."""
-        with self._latch:
-            return self._unlock_then_relock()
+    def unlock_then_relock(self, on_open=None) -> bool:
+        """One latch cycle at a time (the knock loop and the decision worker share it).
 
-    def _unlock_then_relock(self) -> bool:
+        on_open() runs once, right after the bolt has moved out (or the simulated
+        open), and never when the open step fails.
+        """
+        with self._latch:
+            return self._unlock_then_relock(on_open)
+
+    @staticmethod
+    def _notify_open(on_open) -> None:
+        if on_open is None:
+            return
+        try:
+            on_open()
+        except Exception as exc:  # a callback problem is not a motor problem
+            print(f"[LATCH] on_open callback failed: {exc}", flush=True)
+
+    def _unlock_then_relock(self, on_open=None) -> bool:
         """Return True when both step commands finish, or False in simulation."""
         if self._motor is None:
             print("[LATCH] simulated open", flush=True)
+            self._notify_open(on_open)
             try:
                 time.sleep(self.relock_seconds)
             finally:
@@ -112,6 +126,7 @@ class DoorIO:
             stage = "hold"
             try:
                 print("[LATCH] open travel complete", flush=True)
+                self._notify_open(on_open)
                 time.sleep(self.relock_seconds)
             finally:
                 motor.step(travel)

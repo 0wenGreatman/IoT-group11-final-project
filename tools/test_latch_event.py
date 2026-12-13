@@ -1,6 +1,7 @@
 """Run from the repo root with python -m unittest tools.test_latch_event."""
 
 import io
+import threading
 import json
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -105,26 +106,87 @@ class LatchEventTests(unittest.TestCase):
         self.assert_motion(record, True, True)
         self.assertEqual(self.motor.method_calls, [call.step(-2048), call.step(2048), call.release()])
 
-    def test_owner_can_open_with_visitors_pending_and_only_first_reply_is_used(self):
+    def finish_background_logging(self):
+        """supersede_waiting() publishes and logs on daemon threads; wait for them."""
+        for thread in threading.enumerate():
+            if thread is not threading.current_thread() and thread.daemon:
+                thread.join(timeout=2)
+
+    def logged(self):
+        return {
+            json.loads(c.kwargs["Body"])["event_id"]: json.loads(c.kwargs["Body"])
+            for c in self.cloud.s3.put_object.call_args_list
+        }
+
+    def superseded_notices(self):
+        return sorted(
+            c.args[0]["event_id"] for c in self.cloud._publish.call_args_list
+            if c.args and c.args[0].get("type") == "superseded"
+        )
+
+    def pending_visitors_then(self, open_door):
         self.submit_visitor("first")
         self.submit_visitor("second")
         self.assertEqual(self.cloud.pending_count, 2)
-        self.cloud.s3.put_object.assert_not_called()
+        self.cloud.s3.reset_mock()
+        self.cloud._publish.reset_mock()
+        record = open_door()
+        self.finish_background_logging()
+        return record
+
+    def test_owner_opening_cancels_waiting_visitors(self):
+        record = self.pending_visitors_then(self.run_owner_event)
+        self.assert_motion(record, True, True)
+        self.assertEqual(self.cloud.pending_count, 0)
+        self.assertEqual(self.superseded_notices(), ["first", "second"])
+        logged = self.logged()
+        self.assertEqual(logged["first"]["result"], "superseded")
+        self.assertEqual(logged["second"]["result"], "superseded")
+
+        # Old LINE buttons for a cancelled visit no longer reach the latch.
+        self.motor.reset_mock()
+        self.receive_decision("second", "allow")
+        self.assertTrue(self.cloud._decisions.empty())
         self.assertEqual(self.motor.method_calls, [])
 
-        self.cloud.s3.reset_mock()
-        self.assert_motion(self.run_event(), True, True)
+    def test_failed_open_keeps_visitors_waiting(self):
+        self.motor.step.side_effect = OSError("open failed")
+        record = self.pending_visitors_then(self.run_owner_event)
+        self.assert_motion(record, False, False, "open")
         self.assertEqual(self.cloud.pending_count, 2)
+        self.assertEqual(self.superseded_notices(), [])
+        self.assertNotIn("first", self.logged())
+        self.assertNotIn("second", self.logged())
 
-        self.receive_decision("second", "allow")
-        self.receive_decision("second", "deny")
+    def test_failed_relock_still_cancels_because_the_door_opened(self):
+        self.motor.step.side_effect = [None, OSError("relock failed")]
+        record = self.pending_visitors_then(self.run_owner_event)
+        self.assert_motion(record, True, False, "relock")
+        self.assertEqual(self.cloud.pending_count, 0)
+        self.assertEqual(self.superseded_notices(), ["first", "second"])
+
+    def test_allowed_visitor_cancels_the_other_waiting_visitor(self):
+        self.submit_visitor("first")
+        self.submit_visitor("second")
+        self.cloud.s3.reset_mock()
+        self.cloud._publish.reset_mock()
+        self.receive_decision("first", "allow")
+        self.assertEqual(self.cloud.pending_count, 1)  # "second" waits until the bolt is out
         self.cloud.on_decision(*self.cloud._decisions.get_nowait())
-        self.assertTrue(self.cloud._decisions.empty())
-        self.assertEqual(self.cloud.pending_count, 1)
-        record = json.loads(self.cloud.s3.put_object.call_args.kwargs["Body"])
-        self.assertEqual(record["event_id"], "second")
-        self.assertEqual(record["result"], "allowed")
-        self.assert_motion(record, True, True)
+        self.finish_background_logging()
+        self.assertEqual(self.cloud.pending_count, 0)
+        self.assertEqual(self.superseded_notices(), ["second"])
+        logged = self.logged()
+        self.assertEqual(logged["first"]["result"], "allowed")
+        self.assert_motion(logged["first"], True, True)
+        self.assertEqual(logged["second"]["result"], "superseded")
+
+    def run_owner_event(self):
+        self.finish_background_logging()
+        identity = FaceMatch("owner", 0.65, score=0.71)
+        act_on_identity(self.event_id, self.photo, identity, self.cloud, self.door)
+        self.finish_background_logging()
+        return self.logged()[self.event_id]
 
     def test_cooldown_logs_without_upload_or_motor_action(self):
         self.cloud.push_cooldown = 30

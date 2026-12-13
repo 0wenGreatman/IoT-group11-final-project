@@ -83,7 +83,10 @@ def capture_face(camera, detector, output: Path, *, camera_running: bool = False
 NOT_A_FACE = {"no_face", "unreadable_photo"}
 
 def supersede_waiting(cloud) -> None:
-    """The door is opening: drop the other waiting visitors and log them in the background."""
+    """The bolt is out: drop the other waiting visitors and log them in the background.
+
+    Passed to the latch as on_open, so a failed open leaves the visitors waiting.
+    """
     if cloud is None:
         return
     cancelled = cloud.cancel_pending()
@@ -106,9 +109,11 @@ VISITOR_RESULTS = {  # owner decision or request failure -> log result
 }
 
 
-def run_latch(event_id: str, door: DoorIO) -> dict:
+def run_latch(event_id: str, door: DoorIO, cloud=None) -> dict:
+    """Open and relock; once the bolt is out, cancel the other waiting visitors."""
+    on_open = partial(supersede_waiting, cloud) if cloud is not None else None
     try:
-        completed = door.unlock_then_relock()
+        completed = door.unlock_then_relock(on_open=on_open)
     except LatchMotionError as exc:
         print(f"event_id={event_id} latch_error_stage={exc.stage} latch_error={exc}", file=sys.stderr, flush=True)
         door.show_status("latch_error")
@@ -139,9 +144,8 @@ def make_decision_handler(cloud, door: DoorIO):
         print(f"event_id={event_id} decision={decision}", flush=True)
         latch_details = {}
         if decision == "allow":
-            supersede_waiting(cloud)
             door.show_status("owner")
-            latch_details = run_latch(event_id, door)
+            latch_details = run_latch(event_id, door, cloud)
         else:
             door.show_status("denied")
         cloud.log_event(
@@ -163,7 +167,6 @@ def act_on_identity(event_id: str, photo: Path, identity: FaceMatch, cloud, door
         details = {"score": identity.score, "threshold": identity.threshold}
 
     if identity.status == "owner":
-        supersede_waiting(cloud)
         door.show_status("owner")
         latch_details = {}
         latch_done = Event()
@@ -177,7 +180,7 @@ def act_on_identity(event_id: str, photo: Path, identity: FaceMatch, cloud, door
             uploader = threading.Thread(target=log_owner, daemon=True)
             uploader.start()
         try:
-            latch_details = run_latch(event_id, door)
+            latch_details = run_latch(event_id, door, cloud)
         finally:
             latch_done.set()
         if uploader is not None:
