@@ -28,12 +28,16 @@ SW-420 偵測敲門後，Raspberry Pi 4 喚醒相機，偵測到人臉才拍照�
 │  ├─ test_pi_cloud.py     不用硬體，模擬 Pi 的訪客流程（可 --loop 連續測）
 │  ├─ mqtt_test.py         測試 IoT Core 收發
 │  ├─ line_visitor_push.py 直接測 LINE 推播
+│  ├─ line_history_preview.py 用 S3 真實紀錄預覽 LINE 敲門紀錄卡片（不動 Lambda）
+│  ├─ line_rich_menu.py    建立／移除主人專用的 LINE 圖文選單
 │  └─ simulate_door.py     流程邏輯模擬（不連雲端）
 ├─ tests/
-│  └─ test_face_overlay.py 預覽畫框測試（不需相機）：python -m unittest tests/test_face_overlay.py
+│  ├─ test_face_overlay.py 預覽畫框測試（不需相機）：python -m unittest tests/test_face_overlay.py
+│  └─ test_webhook_history.py LINE 敲門紀錄查詢測試（假的 S3／LINE）：python -m unittest tests.test_webhook_history
 ├─ cloud/                  部署在 AWS 上的內容（主控台手動部署）
 │  ├─ lambda/smart-door-push/lambda_function.py     ⚠ 同名：IoT Rule 觸發，推播 LINE
 │  ├─ lambda/smart-door-webhook/lambda_function.py  ⚠ 同名：LINE webhook，發 lock/cmd
+│  ├─ line/rich_menu.png   LINE 圖文選單圖片（2500×843）
 │  ├─ policies/            IAM 與 IoT 政策 JSON
 │  └─ test-events/         Lambda 主控台用的測試事件
 └─ docs/                  提案原檔與正式交付說明
@@ -169,6 +173,26 @@ AWS_PROFILE=smart-door python knock_capture.py \
 啟用 `--preview` 時相機持續取像。瀏覽器的畫面在記憶體中更新，敲門事件才會觸發拍照與辨識。一般敲門喚醒模式可省略 `--preview`。
 
 再加上 `--preview-overlay`，預覽畫面會為每張臉畫框並標示主人相似度，例如 `Owner 0.82 >= 0.65`（綠框）、`Visitor 0.41 < 0.65`（橘框），尚未比對的臉為灰框，左下角顯示每秒偵測次數。人臉偵測約每秒 5 次、主人比對約每秒 2 次，在背景執行緒運作；敲門處理期間暫停，不影響開門流程。上傳到 S3 與 LINE 的照片維持原圖。若畫面明顯卡頓，可調低 `pi/face_overlay.py` 開頭的 `DETECT_HZ`、`COMPARE_HZ`。
+
+## LINE 查詢敲門紀錄
+
+主人可在 LINE 官方帳號的一對一聊天室點「敲門紀錄」「今天」，或輸入「紀錄」「查詢」。Webhook 會從 S3 讀取 `events/*.json`，依紀錄寫入時間由新到舊回覆一則可左右滑動的卡片，每頁最多 8 筆，包含照片、敲門時間、結果與審核人。可選「最近紀錄」「今天」「只看訪客」「拒絕／沒回應」或「更早的紀錄」。「今天」以台灣時間的敲門日期判斷。
+
+只接受 `LINE_OWNER_USER_IDS` 名單內的主人私訊，也支援單一 `LINE_OWNER_USER_ID`。群組和多人聊天室無法查詢。圖文選單只綁給主人。Pi 不需要修改。
+
+照片連結預設 5 分鐘後失效，過期後可重新查詢。請勿轉傳卡片或分享含個資的預覽輸出。S3 保留期限需另行設定。
+
+### 部署順序
+
+1. 確認筆電與 Lambda 角色可以列出 `events/`，並讀取事件、照片和審核結果。新增的 `s3:ListBucket` 權限範例見 `cloud/policies/`。
+2. 預覽會讀取真實 S3 紀錄，並將卡片交給 LINE 驗證。使用 `--send` 前請確認收件人。多位主人時，指定名單內的 `--to` 或在本機設定 `LINE_OWNER_USER_ID`。
+   ```bash
+   python tools/line_history_preview.py           # 用真實紀錄產生卡片，交給 LINE 檢查格式
+   python tools/line_history_preview.py --send    # 推送給指定或唯一的主人
+   ```
+3. 部署 `smart-door-webhook`，並把逾時（Timeout）調成 10 秒。部署後先實際跑一次「允許」與「拒絕」。
+4. 若需保留 30 天，請先確認舊資料可以刪除，再針對 `events/` 和 `decisions/` 兩個前綴分別設定 S3 生命週期規則，讓目前版本在 30 天後過期。啟用版本控制的儲存貯體需另確認舊版本的保留設定。
+5. 建立圖文選單：`python tools/line_rich_menu.py create`（`status` 查看、`remove` 移除）。
 
 ## MQTT 介面
 
