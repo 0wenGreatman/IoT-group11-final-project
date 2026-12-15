@@ -1,4 +1,4 @@
-"""Run from the repo root with python -m unittest tools.test_latch_event."""
+"""Run from the repo root with python -m unittest tests.test_latch_event."""
 
 import io
 import threading
